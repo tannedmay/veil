@@ -1,0 +1,5 @@
+# title: Claude Desktop  (kept only in your Claude account; veil scan reads approval mode, scheduled tasks, memory and login)
+# id|question|why it matters|where
+claude_connectors|Are connector write/delete tools set to "Needs approval" (none on "Always allow", and unused connectors disconnected)?|An "Always allow" tool runs without asking, also one you allowed from a chat prompt or your phone; a connected app is reachable from every chat|Settings > Connectors > select the connector > Tool permissions (Always allow · Needs approval · Blocked)
+claude_sessions|Are only your own devices signed in to your Claude account?|A forgotten session elsewhere can read your chats and use your connectors|Settings > Account > Active sessions ("Where you're logged in"): Terminate the ones you don't know
+claude_privacy|Are chat search and "help improve Claude" set the way you want?|They decide whether past chats are searched and whether your chats may be used for training (veil scan reads memory)|claude.ai > Settings (Privacy)

@@ -1,0 +1,15 @@
+# veil iphone setup installs exactly these (pip install --require-hashes -r this file).
+# Versions and sha256 hashes from PyPI (pypi.org/pypi/<name>/<version>/json): the macOS wheels and the source archive.
+# To update: change a version and replace its hashes with the ones PyPI lists for it.
+iphone_backup_decrypt==0.11.2 \
+    --hash=sha256:f18281997a94313c174aa3839d42db292d198e879fa570799c151ac36ac9c9d7 \
+    --hash=sha256:5f631927419e670e461bc0b9e299fae396445a3c84e0afe747a3464ccbb23ed1
+pycryptodome==4.6.0 \
+    --hash=sha256:80f2b0963ca3b246eb07f03ff104b38cf90cb86fa989a5b335e42a6f193b7920 \
+    --hash=sha256:e7260483b9abf2c4e406ba4f162fe2898e4964c9a05081dee782f5b070464b54 \
+    --hash=sha256:14fdb308aef1c02ab72ab4145a347ed49aed9698f5b18ac4d6b0a5532dae75a0 \
+    --hash=sha256:880cb3967e12576f7d377d050f11884049351cde3af43d87a4a758d682483deb \
+    --hash=sha256:b2d56b5c7d2637facecf423af5029e914a37aed68808def26224985efa501ccc \
+    --hash=sha256:edec62ec86ad8d726b47147632bf3a04b148a53c62483bf79efe00011686e6d2 \
+    --hash=sha256:813f4915facdae4c547a6c3ee6b8dcd8a5b7e0281d03ae3b329959e24bd32916 \
+    --hash=sha256:b1c813476d8977edc91a57f5e9ef7611367d5c5361054fe2de152e3e47dd423d

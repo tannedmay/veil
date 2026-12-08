@@ -1,0 +1,20 @@
+# title: iPhone  (Settings app: the answers stay on your Mac)
+# id|question|why it matters|where
+ip_analytics|Is "Share iPhone & Watch Analytics" off?|Usage and crash data go to Apple and app developers|Settings > Privacy & Security > Analytics & Improvements
+ip_ads|Is "Personalised Ads" off?|Apple profiles you for ads in the App Store, News and Stocks|Settings > Privacy & Security > Apple Advertising
+ip_tracking|Is "Allow Apps to Request to Track" off?|Apps can't ask to follow you across other apps and sites|Settings > Privacy & Security > Tracking
+ip_location|Does no app have location "Always" that doesn't need it?|"Always" lets an app log where you go all day|Settings > Privacy & Security > Location Services (check each app)
+ip_sigloc|Are "Significant Locations" and location-based ads/suggestions off?|A history of places you go is kept and used for suggestions|Settings > Privacy & Security > Location Services > System Services
+ip_adp|Is iCloud "Advanced Data Protection" on?|Without it Apple holds the keys to your iCloud backups, photos and notes|Settings > your name > iCloud > Advanced Data Protection
+ip_backup|Is iCloud Backup either off or covered by Advanced Data Protection?|A backup holds messages, health data and app data|Settings > your name > iCloud > iCloud Backup
+ip_mailprot|Is Mail "Protect Mail Activity" on?|Senders can't see when you open an email or where you are|Settings > Apps > Mail > Privacy Protection
+ip_relay|Is your IP hidden when you browse: iCloud Private Relay on, or a VPN exit node kept on?|Websites and your network see your IP, and with it roughly where you are|Settings > your name > iCloud > Private Relay (iCloud+), or Tailscale > Exit Node
+ip_safari|Safari: "Prevent Cross-Site Tracking" and "Hide IP from trackers" on?|Stops sites following you around|Settings > Apps > Safari
+ip_stolen|Is "Stolen Device Protection" on, with Require Security Delay set to "Always"?|A thief who saw your passcode still can't change your Apple Account; "Always" also covers home and work|Settings > Face ID & Passcode > Stolen Device Protection
+ip_lockscreen|Lock screen: notification previews "When Unlocked" (or Never), and Control Centre, Notification Centre, Today, Wallet and Siri not usable while locked?|Someone holding your phone can't read messages or change settings|Settings > Notifications > Show Previews; Face ID & Passcode > Allow Access When Locked
+ip_accessories|Is Wired Accessories set to "Always Ask" or "Ask for New Accessories"?|A cable or charger in a public place then can't reach your data without your OK (the default is Automatically Allow When Unlocked)|Settings > Privacy & Security > (Security) Wired Accessories
+ip_siri|Is "Improve Siri & Dictation" off?|Audio samples of you go to Apple|Settings > Privacy & Security > Analytics & Improvements
+ip_ai|Apple Intelligence: is the ChatGPT extension off (or only on when you want it)?|Requests would go to OpenAI|Settings > Apple Intelligence & Siri > ChatGPT
+ip_keyboards|No third-party keyboard has "Allow Full Access"?|A keyboard with full access can send everything you type|Settings > General > Keyboard > Keyboards
+ip_permissions|Have you looked at each app's access (veil iphone lists it from the backup) and removed what an app doesn't need? Local Network isn't in that list: check it on the phone|Each app should only have what it needs|Settings > Privacy & Security > (each permission)
+ip_safety|Have you run Safety Check > Manage Sharing & Access?|Shows who and which apps can see your location, photos and accounts|Settings > Privacy & Security > Safety Check

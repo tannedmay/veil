@@ -1,0 +1,8 @@
+.DS_Store
+
+# tool output and local notes (27 Nov 2026)
+*.txt
+__pycache__/
+*.log
+!checklists/*.txt
+!lib/iphone-requirements.txt

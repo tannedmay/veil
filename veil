@@ -1,0 +1,1789 @@
+#!/bin/bash
+# veil - a privacy review for your Mac, phone and accounts, in the terminal. Like Mole, but for privacy.
+# Offline and read-only (except veil fix and veil clean --apply, item by item): veil makes no network calls (veil update runs
+# Homebrew, mas and softwareupdate, which do), no AI, nothing leaves this Mac. Answers are kept in ~/.config/veil only.
+#
+#   veil               interactive menu (↑↓ / j k, Enter, a number, q), like mo
+#   veil scan          check this Mac (✅ ok · ⚠️ look at it · ❌ fix it · · can't tell)
+#   veil list          the checklists: built-in iphone and your own (~/.config/veil/checklists)
+#   veil <checklist>   a to-do list of what no program can read (e.g. veil iphone), then one "all done?" (--each: one by one; --all: every item)
+#   veil iphone setup|discover   read iPhone settings from its encrypted Finder backup, offline (setup installs the library once)
+#   veil new <name>    start your own checklist (kept in ~/.config/veil/checklists, never in this repo)
+#   veil subs          your subscriptions: still used? data you don't need deleted?
+#   veil fix           detect → dry run (each exact command and its undo) → one approval → fix → verify by a second scan
+#   veil fix --dry-run only the plan; veil fix <id|group> only those checks (firewall, analytics, perms, claude...)
+#   veil fix --unkeep  forget what you kept as it is (k and a number at the approve step), so veil asks again
+#   veil clean [app]   what removed apps left running, or everything an app (or a maker's id, e.g. com.vendor) left (a dry run; --apply asks for each item
+#                      and moves it to ~/.config/veil/removed/<date>, with a restore.sh to undo)
+#   veil all           everything in one run: Mac fixes, updates, Mole cleanups, iPhone, checklists; one dry run, one
+#                      question, then verified (--dry-run: plan only). veil checkup is the same
+#   veil perms         every app's access on this Mac (Screen Recording, Accessibility, Full Disk Access, Camera...)
+#   veil claude        Claude Desktop: what lives in your Claude account (approval mode, connectors...), as a checklist
+#   veil claude discover   which Claude Desktop settings are kept on this Mac (names and on/off values only; --deep: also its
+#                      local databases, session folders and login items)
+#   veil fix claude    the same for Claude and AI apps: lockdown profile, browser and approval settings, Mac permissions
+#   veil scan --diff   scan, then show what changed since the last scan (veil diff: the same without scanning)
+#   veil clipboard     why copying on the iPhone doesn't paste on this Mac: checks Handoff, then a 2-minute live test
+#                      (reads only the kinds of data on the clipboard, never what's on it; --no-test, --restart)
+#   veil update        update Homebrew formulas and apps, App Store apps and macOS, asking before each (--dry-run: list only)
+#   veil arc           Arc → Zen (Arc shuts down 22 Dec 2026): Spaces, pinned tabs, Favorites as a bookmarks file Zen
+#                      imports (Zen's own import skips them); offline, writes one file (mode 600), changes nothing else
+#   veil arc version   Arc's and Zen's versions, and whether Zen can import Arc's Spaces itself (Zen 1.24+)
+#   veil arc zen       how to make Zen match Arc: Zen's own import, option "Spaces and pinned tabs"
+#   veil fix zen       Zen's privacy (veil scan checks it): Strict tracking protection, HTTPS-Only, DNS over HTTPS, telemetry
+#   veil arc sync      all of it in one run: check, extensions, unpinned tabs, keys, then check again (-n: dry run)
+#   veil arc check     after Zen's import: each Arc Space vs its Zen space (pinned tabs, folders, icon), Favorites vs Essentials
+#   veil arc extensions  Arc extensions not yet in Zen, each with an addons.mozilla.org search link (--open opens them)
+#   veil arc tabs      Arc's unpinned (Today) tabs, opened by Zen into each space in turn (asks first; -n lists only)
+#   veil arc settings  Arc's keys (⌘D pins...) and ⌃Tab order where Zen's differ: dry run, approve, backup + undo.sh
+#   veil arc discover  how Arc and Zen keep Spaces/workspaces, pins and Essentials: field and table names, counts only
+#   veil report        one screen: last scan, "no" answers, questions due again (--json: ids and statuses only)
+#   veil nudge         one line if a scan or questions are due, at most once a day (for ~/.zshrc); silent otherwise
+#
+# Settings (optional) in ~/.config/veil/config, one per line:
+#   CODE_DIRS="~/Developer ~/Projects"          folders that must not sit in a synced cloud folder
+#   SECRET_DIRS="~/.config/myapp/secrets"       extra folders whose files must be readable only by you
+#   SCAN_DAYS=30                                 veil nudge reminds you to scan after this many days
+#
+# Works with macOS's own bash 3.2. Checklist answers expire after VEIL_DAYS (default 90) and are asked again.
+set -u
+HERE="$(cd "$(dirname "$(readlink "$0" 2>/dev/null || echo "$0")")" && pwd)"
+[ -d "$HERE/checklists" ] || HERE="$(cd "$(dirname "$0")" && pwd)"
+STATE="${VEIL_HOME:-$HOME/.config/veil}"
+ANSWERS="$STATE/answers.tsv"; LAST="$STATE/last-scan.tsv"; SUBS="$STATE/subscriptions.txt"
+DAYS="${VEIL_DAYS:-90}"
+mkdir -p "$STATE/checklists" && chmod 700 "$STATE"; touch "$ANSWERS"; chmod 600 "$ANSWERS"
+conf() { sed -n "s/^$1=//p" "$STATE/config" 2>/dev/null | tail -1 | tr -d '"' | sed "s#~#$HOME#g"; }
+CODE_DIRS="$(conf CODE_DIRS)"; [ -n "$CODE_DIRS" ] || CODE_DIRS="$HOME/Developer $HOME/Projects $HOME/code $HOME/src"
+SECRET_DIRS="$(conf SECRET_DIRS)"
+SCAN_DAYS="$(conf SCAN_DAYS)"; case "$SCAN_DAYS" in ''|*[!0-9]*) SCAN_DAYS=30;; esac
+usage() { awk 'NR>1 && /^#/ {print; next} NR>1 {exit}' "$0"; }
+
+if [ -t 1 ]; then G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; D=$'\e[2m'; B=$'\e[1m'; N=$'\e[0m'; else G= Y= R= D= B= N=; fi
+today() { date +%Y-%m-%d; }
+days_since() {  # YYYY-MM-DD -> days ago (BSD date on the Mac, GNU date elsewhere)
+  local t; t=$(date -j -f %Y-%m-%d "$1" +%s 2>/dev/null || date -d "$1" +%s 2>/dev/null) || { echo 9999; return; }
+  echo $(( ( $(date +%s) - t ) / 86400 ))
+}
+have() { command -v "$1" >/dev/null 2>&1; }
+# tmo <seconds> <command...>: run it, but give up after that long (a stuck network or FUSE disk can hang lsof and
+# friends forever). Exit status 137 means it was stopped. bash 3.2 has no timeout command, so: background + watcher.
+tmo() {
+  local s="$1" p w r; shift
+  "$@" & p=$!
+  ( sleep "$s"; kill -9 "$p" ) >/dev/null 2>&1 & w=$!
+  wait "$p" 2>/dev/null; r=$?
+  kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
+  return $r
+}
+rd() { defaults read "$@" 2>/dev/null; }             # a setting, or nothing
+
+# ---------------------------------------------------------------------------------------------------- scan
+# What you chose to keep as it is (veil fix: k and the number): id<TAB>item<TAB>date. The scan shows these as kept,
+# not as a warning. To be asked again: veil fix --unkeep, or delete the line.
+KEPT="$STATE/kept.tsv"
+kept() { [ -f "$KEPT" ] && awk -F'\t' -v a="$1" -v b="$2" '$1==a && $2==b {f=1} END {exit !f}' "$KEPT"; }
+IDS=(); STS=(); TITLES=(); INFOS=(); FIXES=()
+res() { IDS+=("$1"); STS+=("$2"); TITLES+=("$3"); INFOS+=("$4"); FIXES+=("${5:-}"); }
+
+scan_mac() {
+  local o v n f c
+  # Disk and system protection
+  o=$(tmo 5 fdesetup status 2>/dev/null)
+  case "$o" in *"is On"*) res filevault ok "FileVault disk encryption" "on";;
+    "") res filevault na "FileVault disk encryption" "can't read";;
+    *) res filevault bad "FileVault disk encryption" "off: anyone with the Mac can read the disk" "veil fix filevault";; esac
+  o=$(tmo 5 /usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate 2>/dev/null)
+  case "$o" in *enabled*) res firewall ok "Firewall" "on";; "") res firewall na "Firewall" "can't read";;
+    *) res firewall bad "Firewall" "off" "veil fix firewall";; esac
+  o=$(tmo 5 /usr/libexec/ApplicationFirewall/socketfilterfw --getstealthmode 2>/dev/null)
+  case "$o" in *enabled*|*" on"*) res stealth ok "Firewall stealth mode" "on";; "") res stealth na "Firewall stealth mode" "can't read";;
+    *) res stealth warn "Firewall stealth mode" "off: the Mac answers pings and probes on any network" "veil fix firewall";; esac
+  o=$(tmo 5 csrutil status 2>/dev/null)
+  case "$o" in *enabled*) res sip ok "System Integrity Protection" "on";; "") res sip na "System Integrity Protection" "can't read";;
+    *) res sip bad "System Integrity Protection" "off" "Recovery mode: csrutil enable";; esac
+  o=$(tmo 5 spctl --status 2>/dev/null)
+  case "$o" in *enabled*) res gatekeeper ok "Gatekeeper" "on";; "") res gatekeeper na "Gatekeeper" "can't read";;
+    *) res gatekeeper bad "Gatekeeper" "off: unsigned apps run without a check" "sudo spctl --master-enable";; esac
+  v=$(rd /Library/Preferences/com.apple.SoftwareUpdate CriticalUpdateInstall)
+  case "$v" in 1) res secupdates ok "Automatic security updates" "on";; 0) res secupdates bad "Automatic security updates" "off" "veil fix updates";;
+    *) res secupdates ok "Automatic security updates" "on (default)";; esac
+  o=$(tmo 5 sysadminctl -screenLock status 2>&1)
+  case "$o" in *immediate*) res screenlock ok "Password right after sleep" "immediately";;
+    *off*) res screenlock bad "Password right after sleep" "off" "veil fix screenlock";;
+    *delay*) res screenlock warn "Password right after sleep" "$(echo "$o" | sed -n 's/.*screenLock delay is //p' | head -1)" "veil fix screenlock";;
+    *) res screenlock na "Password right after sleep" "can't read";; esac
+
+  # What goes to Apple and advertisers
+  v=$(rd "/Library/Application Support/CrashReporter/DiagnosticMessagesHistory.plist" AutoSubmit)
+  case "$v" in 0) res analytics ok "Share Mac analytics with Apple" "off";; 1) res analytics warn "Share Mac analytics with Apple" "on" "veil fix analytics";;
+    *) res analytics na "Share Mac analytics with Apple" "can't read";; esac
+  v=$(rd "/Library/Application Support/CrashReporter/DiagnosticMessagesHistory.plist" ThirdPartyDataSubmit)
+  case "$v" in 0) res analytics3p ok "Share crash data with app developers" "off";; 1) res analytics3p warn "Share crash data with app developers" "on" "veil fix analytics";;
+    *) res analytics3p na "Share crash data with app developers" "can't read";; esac
+  v=$(rd com.apple.AdLib allowApplePersonalizedAdvertising)
+  case "$v" in 0) res ads ok "Personalised Apple ads" "off";; 1) res ads warn "Personalised Apple ads" "on" "veil fix ads";;
+    *) res ads warn "Personalised Apple ads" "never set (Apple's default is on)" "veil fix ads";; esac
+  v=$(rd com.apple.assistant.support "Siri Data Sharing Opt-In Status")
+  case "$v" in 2) res siri ok "Improve Siri & Dictation (recordings)" "off";; 1) res siri warn "Improve Siri & Dictation (recordings)" "on: audio samples go to Apple" "veil fix siri";;
+    *) res siri ok "Improve Siri & Dictation (recordings)" "not opted in";; esac
+  v=$(rd com.apple.sharingd DiscoverableMode)
+  case "$v" in Everyone) res airdrop warn "AirDrop" "Everyone: strangers nearby see your name" "veil fix airdrop";;
+    *) res airdrop ok "AirDrop" "${v:-Contacts Only}";; esac
+
+  # iCloud: what of yours sits in Apple's cloud
+  if [ -e "$HOME/Library/Mobile Documents/com~apple~CloudDocs/Desktop" ] || [ -e "$HOME/Library/Mobile Documents/com~apple~CloudDocs/Documents" ]; then
+    res icloud_desktop warn "iCloud Desktop & Documents" "on: those folders live in iCloud (with Advanced Data Protection they're end-to-end encrypted)" "veil fix icloud"
+  else res icloud_desktop ok "iCloud Desktop & Documents" "off"; fi
+  local d synced="" checked=""
+  for d in $CODE_DIRS; do
+    f=$(cd "$d" 2>/dev/null && pwd -P) || continue; checked="$checked ${d/#$HOME/~}"
+    case "$f" in *CloudDocs*|*Mobile\ Documents*|*Dropbox*|*OneDrive*|*Google\ Drive*|*CloudStorage*) synced="$synced ${d/#$HOME/~}";; esac
+  done
+  if [ -n "$synced" ]; then res code_cloud bad "Code folders in a synced cloud folder" "$synced (keys, .env files and data go to that cloud)" "move them out, or set CODE_DIRS"
+  elif [ -n "$checked" ]; then res code_cloud ok "Code folders in a synced cloud folder" "no:$checked"; fi
+
+  # Open doors
+  if have lsof; then
+    local lo lrc; lo=$(tmo 15 lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null); lrc=$?
+    if [ $lrc = 137 ]; then res listening na "Other apps listening on the network" "timed out: lsof hung (often a stuck network or FUSE disk: check Finder's sidebar, or restart)"; else
+    o=$(printf '%s\n' "$lo" | awk 'NR>1 && $9 !~ /^(127\.0\.0\.1|\[::1\]|localhost):/ {split($9,a,":"); print $1 ":" a[length(a)]}' | sort -u | tr '\n' ' ')
+    # Apple's own (device sync, Handoff) and Tailscale are expected; AirPlay Receiver (ControlCenter 5000/7000) is a choice
+    local known="" other="" x
+    for x in $o; do case "$x" in AMPDevice*|rapportd*|IPNExtens*|Tailscale*|sharingd*) known="$known ${x%%:*}";; ControlCe*) ;; *) other="$other $x";; esac; done
+    case "$o" in *ControlCe*) res airplay warn "AirPlay Receiver" "on: other devices on your Wi-Fi can find and stream to this Mac" "System Settings > General > AirDrop & Handoff > AirPlay Receiver (off, or Current User)";; esac
+    if [ -z "$other" ]; then res listening ok "Other apps listening on the network" "none${known:+ (expected:$known)}"
+    else res listening warn "Other apps listening on the network" "$other" "check each is meant to be reachable from your Wi-Fi"; fi
+    fi
+  fi
+  if have launchctl; then v=$(tmo 5 launchctl print-disabled system 2>/dev/null | grep -c '"com.openssh.sshd" => enabled')
+  [ "${v:-0}" -gt 0 ] && res ssh_server warn "Remote Login (ssh into this Mac)" "on" "veil fix sharing" || res ssh_server ok "Remote Login (ssh into this Mac)" "off"; fi
+
+  # iPhone/iPad backups kept on this Mac (Finder): unencrypted ones hold messages, photos and app data in the clear
+  local bk enc=0 plain=0
+  for bk in "$HOME/Library/Application Support/MobileSync/Backup"/*/Manifest.plist; do
+    [ -f "$bk" ] || continue
+    case "$(pl "$bk" IsEncrypted)" in true) enc=$((enc+1));; false) plain=$((plain+1));; esac
+  done
+  if [ $plain -gt 0 ]; then res ios_backup bad "iPhone backups on this Mac encrypted" "$plain not encrypted (messages, photos, app data readable)" "Finder > your iPhone > Encrypt local backup (or delete old ones: Manage Backups)"
+  elif [ $enc -gt 0 ]; then res ios_backup ok "iPhone backups on this Mac encrypted" "yes ($enc)"
+  elif [ -d "$HOME/Library/Application Support/MobileSync/Backup" ] && ! ls "$HOME/Library/Application Support/MobileSync/Backup" >/dev/null 2>&1; then
+    res ios_backup na "iPhone backups on this Mac encrypted" "can't read (give Terminal Full Disk Access)"; fi
+
+  # Mail app: rules that send mail elsewhere or run a script (a known way to leak mail or persist), read from the
+  # rule files on this Mac and in iCloud. Only counts are shown, never addresses. Needs Full Disk Access for Terminal.
+  local rf rules="" rfound=0 fwd=0 scr=0 p
+  for rf in "$HOME"/Library/Mail/V*/MailData/SyncedRules.plist "$HOME"/Library/Mail/V*/MailData/UnsyncedRules.plist \
+            "$HOME"/Library/Mobile\ Documents/com.apple.mail/Data/*/MailData/SyncedRules.plist; do
+    [ -f "$rf" ] || continue; rfound=1
+    p=$(tmo 5 plutil -p "$rf" 2>/dev/null) || { rfound=2; continue; }
+    fwd=$((fwd + $(printf '%s\n' "$p" | grep -ciE '"[^"]*(forward|redirect)[^"]*" => "[^"]*@')))
+    scr=$((scr + $(printf '%s\n' "$p" | grep -ciE '"[^"]*applescript[^"]*" => "[^"]+"')))
+  done
+  if [ $rfound = 0 ] && [ -d "$HOME/Library/Mail" ] && ! ls "$HOME/Library/Mail" >/dev/null 2>&1; then
+    res mail_rules na "Mail rules sending mail elsewhere" "can't read (give Terminal Full Disk Access)"
+  elif [ $rfound != 0 ]; then
+    if [ $((fwd + scr)) = 0 ]; then res mail_rules ok "Mail rules sending mail elsewhere" "none"
+    else res mail_rules bad "Mail rules sending mail elsewhere" "$fwd forward/redirect, $scr run a script: check each is yours" "Mail > Settings > Rules"; fi
+  fi
+
+  # Mail Privacy Protection: one number in Mail's group container, LoadRemoteContent-v2, not documented by Apple.
+  # It's a bit field. From four known cases (this Mac: 1 = on; lapcatsoftware.com 2026/6/6: 3 = on, 15 = Block All;
+  # landsman/config#218: 9 = off with Hide IP): 8 = Protect Mail Activity OFF, 4 = Block All Remote Content,
+  # 1 = Hide IP Address (2 unknown). Checked only when Mail has accounts.
+  local mp macc
+  macc=$(ls -d "$HOME"/Library/Mail/V*/*-*-*-*-* 2>/dev/null | wc -l | tr -d ' ')
+  if [ "${macc:-0}" -gt 0 ]; then
+    mp=$(rd "$HOME/Library/Group Containers/group.com.apple.mail/Library/Preferences/group.com.apple.mail" LoadRemoteContent-v2)
+    case "$mp" in
+      "") res mail_privacy na "Mail: Protect Mail Activity" "can't read (give Terminal Full Disk Access)";;
+      *[!0-9]*) res mail_privacy na "Mail: Protect Mail Activity" "unexpected setting ($mp)";;
+      *) if [ $((mp & 8)) = 0 ]; then res mail_privacy ok "Mail: Protect Mail Activity" "on"
+         elif [ $((mp & 4)) != 0 ]; then res mail_privacy ok "Mail: Protect Mail Activity" "off, but all remote content blocked"
+         elif [ $((mp & 1)) != 0 ]; then res mail_privacy warn "Mail: Protect Mail Activity" "off (your IP is hidden, but senders see when you open their mail)" "Mail > Settings > Privacy > Protect Mail Activity"
+         else res mail_privacy warn "Mail: Protect Mail Activity" "off: senders can see your IP and when you open their mail" "Mail > Settings > Privacy > Protect Mail Activity"; fi;;
+    esac
+  fi
+
+  # Your own secrets on disk
+  # Well-known secret files plus your SECRET_DIRS: readable only by you
+  local open="" x
+  for x in "$HOME"/.ssh/id_* "$HOME"/.ssh/config "$HOME/.aws/credentials" "$HOME/.netrc" "$HOME/.docker/config.json" \
+           "$HOME/.kube/config" "$HOME/.config/gh/hosts.yml" "$HOME/.npmrc" "$HOME/.pypirc" "$HOME/.git-credentials"; do
+    case "$x" in *.pub) continue;; esac
+    [ -f "$x" ] && [ -n "$(find "$x" \( -perm -g=r -o -perm -o=r \) 2>/dev/null)" ] && open="$open ${x/#$HOME/~}"
+  done
+  for d in $SECRET_DIRS; do
+    [ -d "$d" ] && for x in $(find "$d" -type f \( -perm -g=r -o -perm -o=r \) 2>/dev/null); do open="$open ${x/#$HOME/~}"; done
+  done
+  [ -z "$open" ] && res secrets_mode ok "Secret files readable only by you" "yes" \
+    || res secrets_mode bad "Secret files readable only by you" "readable by others:$open" "chmod 600 <file>"
+  n=0; local keys="" keptk=""
+  for k in "$HOME"/.ssh/id_* "$HOME"/.ssh/*key*; do
+    [ -f "$k" ] || continue; case "$k" in *.pub|*known_hosts*|*config*) continue;; esac
+    head -c 40 "$k" 2>/dev/null | grep -q "PRIVATE KEY" || continue
+    case "$k" in *_sk) continue;; esac          # a security-key (FIDO) handle: the hardware key is the protection
+    if tmo 5 ssh-keygen -y -P "" -f "$k" </dev/null >/dev/null 2>&1; then
+      if kept ssh_keys "$(basename "$k")"; then keptk="$keptk $(basename "$k")"; else n=$((n+1)); keys="$keys $(basename "$k")"; fi; fi
+  done
+  [ "$n" = 0 ] && res ssh_keys ok "ssh keys have a passphrase" "$([ -n "$keptk" ] && echo "kept by you without one:$keptk" || echo yes)" \
+    || res ssh_keys warn "ssh keys have a passphrase" "$n without:$keys (fine for a key locked to one command; your own key should have one)" "ssh-keygen -p -f ~/.ssh/<key>"
+  n=0
+  for h in "$HOME/.zsh_history" "$HOME/.bash_history"; do
+    [ -f "$h" ] || continue
+    c=$(grep -aciE '(password|passwd|token|secret|api[_-]?key)[=: ]+[^ $]{6,}' "$h" 2>/dev/null); n=$((n + ${c:-0}))
+  done
+  [ "$n" = 0 ] && res history ok "Secrets typed into shell history" "none found" \
+    || res history warn "Secrets typed into shell history" "$n line(s) look like a password or token (not shown)" "veil fix history"
+
+  scan_perms
+  scan_ai
+  scan_zen
+
+  # What starts by itself (switched off in Login Items = disabled in launchd)
+  o=$(ls "$HOME/Library/LaunchAgents" /Library/LaunchAgents /Library/LaunchDaemons 2>/dev/null | grep '\.plist$' | grep -viE '^com\.apple\.' | sed 's/\.plist$//' | sort -u | tr '\n' ' ')
+  local off risky="" riskyoff="" riskykept="" x
+  off=$( (tmo 5 launchctl print-disabled "gui/$(id -u)"; tmo 5 launchctl print-disabled system) 2>/dev/null | awk -F'"' '/=> (disabled|true)/ {print $2}')
+  for x in $o; do case "$x" in *proxyman*|*charles*|*zoom*|*teamviewer*|*anydesk*|*logmein*)
+    if echo "$off" | grep -qxF "$x"; then riskyoff="$riskyoff $x"; elif kept autostart_risky "$x"; then riskykept="$riskykept $x"; else risky="$risky $x"; fi;; esac; done
+  [ -n "$risky" ] && res autostart_risky warn "Starts by itself and can see traffic or the screen" "$risky" "remove the app if you don't use it: veil clean <app>"
+  [ -n "$riskyoff" ] && res autostart_risky_off ok "Traffic/screen helpers switched off" "$riskyoff (still installed)"
+  [ -n "$riskykept" ] && res autostart_risky_kept ok "Traffic/screen helpers you keep" "$riskykept (kept by you)"
+  [ -z "$o" ] && res autostart ok "Things that start by themselves" "none besides Apple's" \
+    || res autostart info "Things that start by themselves" "$o" "remove what you don't recognise: System Settings > General > Login Items"
+  n=$(stale_items 2>/dev/null | grep -c .)
+  [ "$n" = 0 ] && res stale ok "Left behind by removed apps" "nothing" \
+    || res stale warn "Left behind by removed apps" "$n launch item(s) or helper(s) whose app is gone" "veil clean"
+
+  # Network: macOS sends ordinary lookups to the first resolver ("resolver #1"); the rest only answer
+  # their own domains or one network, so only the first decides who sees the sites you visit
+  local sd dnsall primary who ip
+  sd=$(tmo 5 scutil --dns 2>/dev/null)
+  dnsall=$(printf '%s\n' "$sd" | awk '/nameserver\[[0-9]+\]/ {print $3}' | sort -u | tr '\n' ' ')
+  primary=$(printf '%s\n' "$sd" | awk '/^resolver #1$/ {f=1} f && /nameserver\[0\]/ {print $3; exit}')
+  dns_who() { case "$1" in 100.100.100.100) echo Tailscale;; 45.90.28.*|45.90.30.*|2a07:a8c0:*|2a07:a8c1:*) echo NextDNS;;
+    1.1.1.1|1.0.0.1) echo Cloudflare;; 8.8.8.8|8.8.4.4) echo Google;; 9.9.9.9|149.112.112.112) echo Quad9;;
+    10.64.0.1|194.242.2.*) echo Mullvad;; 127.0.0.1|::1) echo "this Mac";;
+    192.168.*|10.*|172.1[6-9].*|172.2?.*|172.3[01].*|fe80:*|fd*) echo "router/ISP";; *) echo other;; esac; }
+  if [ -n "$primary" ]; then
+    who=$(dns_who "$primary")
+    case "$who" in "router/ISP"|other) res dns warn "DNS (who sees the sites you visit)" "$primary ($who): your ISP or router may see every site you visit" "use an encrypted DNS: Tailscale DNS, a NextDNS profile or your VPN's";;
+      *) res dns ok "DNS (who sees the sites you visit)" "$primary ($who)$(o2=""; for ip in $dnsall; do [ "$ip" = "$primary" ] || o2="$o2 $ip"; done; [ -n "$o2" ] && printf ' · only for their own networks:%s' "$o2")";; esac
+  fi
+  if have tailscale || [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then
+    o=$( (tmo 5 tailscale status 2>/dev/null || tmo 5 /Applications/Tailscale.app/Contents/MacOS/Tailscale status 2>/dev/null) | head -1)
+    case "$o" in *stopped*|*"Logged out"*|"") res tailscale warn "Tailscale" "not connected: devices on your tailnet can't be reached privately, and its DNS isn't in use" "open Tailscale";;
+      *) case " $dnsall " in *" 100.100.100.100 "*) res tailscale ok "Tailscale" "connected, its DNS in use";;
+           *) res tailscale warn "Tailscale" "connected, but its DNS isn't in use (an app update can switch it off)" "Tailscale menu > Use Tailscale DNS";; esac;; esac
+  fi
+}
+
+icon() { case "$1" in ok) printf "%s✅%s" "$G" "$N";; warn) printf "%s⚠️ %s" "$Y" "$N";; bad) printf "%s❌%s" "$R" "$N";; info) printf "%sℹ️ %s" "$D" "$N";; *) printf "%s· %s" "$D" "$N";; esac; }
+
+# CIS Apple macOS 26 Tahoe Benchmark v1.0.0 numbers for the checks that have one (as numbered by Mergen, which
+# implements that benchmark: github.com/sametsazak/mergen). FileVault is in the benchmark without a number there,
+# so it gets none here rather than a guess. AirDrop: CIS wants it off; veil accepts Contacts Only.
+cis_of() { case "$1" in
+  secupdates) echo 1.2;; icloud_desktop) echo 2.1.1.3;; firewall) echo 2.2.1;; stealth) echo 2.2.2;;
+  airdrop) echo 2.3.1.1;; airplay) echo 2.3.1.2;; ssh_server) echo 2.3.3.4;;
+  analytics) echo 2.6.3.1;; siri) echo 2.6.3.2;; analytics3p) echo 2.6.3.4;; ads) echo 2.6.4;; gatekeeper) echo 2.6.5;;
+  screenlock) echo 2.11.2;; sip) echo 5.1.1;; esac; }
+
+SCANS="$STATE/scans"   # one dated copy per scan, for veil diff (the newest 24 are kept)
+scan_save() {  # IDS... -> last-scan.tsv, and a dated copy in scans/ for veil diff (the newest 24 are kept)
+  local i c det snap
+  : > "$LAST"; chmod 600 "$LAST"
+  for i in "${!IDS[@]}"; do
+    c=$(cis_of "${IDS[$i]}"); det=$(printf '%s' "${INFOS[$i]}" | tr '\t\n' '  ')
+    printf "%s\t%s\t%s\t%s\t%s\t%s\n" "${IDS[$i]}" "${STS[$i]}" "${TITLES[$i]}" "$(today)" "$det" "$c" >> "$LAST"
+  done
+  mkdir -p "$SCANS" && chmod 700 "$SCANS"
+  snap="$SCANS/$(date +%Y-%m-%d-%H%M%S).tsv"; cp "$LAST" "$snap" && chmod 600 "$snap"
+  ls -1 "$SCANS"/*.tsv 2>/dev/null | sort -r | tail -n +25 | while IFS= read -r f; do rm -f "$f"; done
+}
+cmd_scan() {
+  IDS=(); STS=(); TITLES=(); INFOS=(); FIXES=()
+  scan_mac
+  local i bad=0 warn=0 ok=0 c
+  printf "%s\n" "${B}veil · this Mac$N  ${D}(read-only, offline)$N"
+  for i in "${!IDS[@]}"; do
+    c=$(cis_of "${IDS[$i]}")
+    printf "  %s %-40s %s%s%s%s\n" "$(icon "${STS[$i]}")" "${TITLES[$i]}" "$D" "${INFOS[$i]}" "${c:+ · CIS $c}" "$N"
+    [ -n "${FIXES[$i]}" ] && [ "${STS[$i]}" != ok ] && printf "     %s↳ %s%s\n" "$D" "${FIXES[$i]}" "$N"
+    case "${STS[$i]}" in bad) bad=$((bad+1));; warn) warn=$((warn+1));; ok) ok=$((ok+1));; esac
+  done
+  printf "\n  %s%d ok%s · %s%d to look at%s · %s%d to fix%s\n" "$G" $ok "$N" "$Y" $warn "$N" "$R" $bad "$N"
+  [ $((bad + warn)) = 0 ] || printf "  %sveil fix: a dry run of every change, then one question%s\n" "$D" "$N"
+  scan_save
+  if [ "${1:-}" = --diff ]; then echo; cmd_diff; else
+    [ "$(ls -1 "$SCANS"/*.tsv 2>/dev/null | wc -l)" -gt 1 ] && [ -n "$(cmd_diff --quiet)" ] && printf "  %schanged since the last scan: veil diff%s\n" "$Y" "$N"
+  fi
+  due_line
+}
+
+# veil diff [older.tsv]: what changed between the last two scans (or since a given one): status changes, checks
+# that appeared or went away, and for list-like checks (apps, permissions, listeners) which items came or went.
+cmd_diff() {
+  local quiet="" a b
+  [ "${1:-}" = --quiet ] && { quiet=1; shift; }
+  b=$(ls -1 "$SCANS"/*.tsv 2>/dev/null | sort -r | sed -n 1p)
+  a=${1:-$(ls -1 "$SCANS"/*.tsv 2>/dev/null | sort -r | sed -n 2p)}
+  [ -n "$a" ] && [ -n "$b" ] && [ -f "$a" ] || { [ -n "$quiet" ] || echo "  need two scans to compare (run veil scan again later)"; return 0; }
+  [ -n "$quiet" ] || printf "%s\n" "${B}veil · changes$N  ${D}$(basename "$a" .tsv) → $(basename "$b" .tsv)$N"
+  awk -F'\t' -v q="$quiet" '
+    function ic(s) { return s=="ok" ? "✅" : s=="warn" ? "⚠️ " : s=="bad" ? "❌" : s=="info" ? "ℹ️ " : "·" }
+    function words(s, arr,   n, i, w, k) { n = split(s, w, /[ ,·:()]+/); k = 0
+      for (i = 1; i <= n; i++) if (w[i] != "" && w[i] !~ /^[0-9.]+$/) arr[w[i]] = 1 }
+    FNR == NR { os[$1] = $2; ot[$1] = $3; od[$1] = $5; next }
+    { seen[$1] = 1
+      if (!($1 in os)) { out = out sprintf("  new      %s %s  %s\n", ic($2), $3, $5); next }
+      if (os[$1] != $2) out = out sprintf("  %s → %s  %s  %s\n", ic(os[$1]), ic($2), $3, $5)
+      else if (od[$1] != $5 && ($2 == "info" || $2 == "warn" || $2 == "bad")) {
+        delete A; delete B; words(od[$1], A); words($5, B); add = ""; rem = ""
+        for (w in B) if (!(w in A)) add = add " " w
+        for (w in A) if (!(w in B)) rem = rem " " w
+        if (add != "" || rem != "") out = out sprintf("  changed  %s %s %s%s\n", ic($2), $3, (add != "" ? " +" add : ""), (rem != "" ? "  −" rem : ""))
+      } }
+    END { for (k in os) if (!(k in seen)) out = out sprintf("  gone     %s %s\n", ic(os[k]), ot[k])
+      if (q != "") { if (out != "") print "x"; exit }
+      if (out == "") print "  nothing changed"; else printf "%s", out }' "$a" "$b"
+}
+
+# ---------------------------------------------------------------------------------------------------- checklists
+answer_of() { awk -F'\t' -v id="$1" '$1==id {a=$2; d=$3} END {if (a!="") print a "\t" d}' "$ANSWERS"; }
+save_answer() { printf "%s\t%s\t%s\n" "$1" "$2" "$(today)" >> "$ANSWERS"; }
+
+run_checklist() {  # file: id|question|why|where. Lists what's due as one to-do list, then asks once (--each: one by one; --all: every item)
+  local file opt="${2:-}" id q why where n=0 due="" a
+  file=$(checklist_file "$1") || { echo "no checklist '$1' (veil list)"; return 1; }
+  printf "%s\n" "${B}veil · $(sed -n 's/^# title: //p' "$file")$N"
+  while IFS='|' read -r -u 3 id q why where; do
+    case "$id" in ''|\#*) continue;; esac
+    [ "$opt" = --all ] || is_due "$id" || continue
+    n=$((n+1)); due="$due $id"
+    printf "\n  %2d %s\n     %s↳ %s%s\n" $n "$q" "$D" "$where" "$N"
+  done 3< "$file"
+  [ $n = 0 ] && { printf "  %s✅ all done within %s days%s\n" "$G" "$DAYS" "$N"; return 0; }
+  if [ "$opt" != --each ]; then
+    printf "\n  Set or check these, then:  %sy%s all done · %se%s go through one by one · %sq%s later\n  > " "$B" "$N" "$B" "$N" "$B" "$N"
+    read -r -n1 a; echo
+    case "$a" in
+      y|Y) for id in $due; do save_answer "$id" yes; done
+           printf "  %s✅ saved; veil asks again in %s days%s\n" "$G" "$DAYS" "$N"; return 0;;
+      e|E) ;;
+      *) printf "  %snothing saved%s\n" "$D" "$N"; return 0;;
+    esac
+  fi
+  printf "  %sy = yes · n = no · s = skip · q = stop%s\n" "$D" "$N"
+  while IFS='|' read -r -u 3 id q why where; do
+    case " $due " in *" $id "*) ;; *) continue;; esac
+    printf "\n  %s%s%s\n  %s%s%s\n  %s↳ %s%s\n  > " "$B" "$q" "$N" "$D" "$why" "$N" "$D" "$where" "$N"
+    read -r -n1 a; echo
+    case "$a" in y|Y) save_answer "$id" yes;; n|N) save_answer "$id" no; printf "  %s→ fix it there, then run this again%s\n" "$Y" "$N";;
+      q|Q) break;; *) ;; esac
+  done 3< "$file"
+}
+
+cmd_subs() {
+  [ -f "$SUBS" ] || { cat > "$SUBS" <<'EOF'
+# One service per line: name | what data of yours it holds
+# e.g.  Netflix | viewing history, card
+EOF
+    chmod 600 "$SUBS"; }
+  printf "%s\n" "${B}veil · subscriptions$N  ${D}(your list: $SUBS)$N"
+  local n=0 name data id a
+  while IFS='|' read -r -u 3 name data; do
+    case "$name" in ''|\#*) continue;; esac
+    n=$((n+1)); name=$(echo "$name" | sed 's/ *$//'); id="sub:$(echo "$name" | tr 'A-Z ' 'a-z_')"
+    prev=$(answer_of "$id"); [ -n "$prev" ] && [ "${prev%%$'\t'*}" = yes ] && [ "$(days_since "${prev#*$'\t'}")" -lt "$DAYS" ] && continue
+    printf "\n  %s%s%s %s(%s)%s\n  Still using it, and is the data it holds only what it needs? (y/n/s)\n  > " "$B" "$name" "$N" "$D" "${data# }" "$N"
+    read -r -n1 a; echo
+    case "$a" in y|Y) save_answer "$id" yes;; n|N) save_answer "$id" no; printf "  %s→ cancel it, or delete old data in its account settings%s\n" "$Y" "$N";; q|Q) break;; esac
+  done 3< "$SUBS"
+  [ $n = 0 ] && printf "  Add your subscriptions to %s (open it with: open -e %s)\n" "$SUBS" "$SUBS"
+}
+
+checklist_file() { local f; for f in "$STATE/checklists/$1.txt" "$HERE/checklists/$1.txt"; do [ -f "$f" ] && { echo "$f"; return 0; }; done; return 1; }
+checklist_names() { ls "$HERE"/checklists/*.txt "$STATE"/checklists/*.txt 2>/dev/null | sed 's#.*/##; s/\.txt$//' | sort -u; }
+cmd_list() {
+  local n f t
+  printf "%s\n" "${B}veil · checklists$N"
+  local mine
+  for n in $(checklist_names); do f=$(checklist_file "$n"); t=$(sed -n 's/^# title: //p' "$f")
+    mine=""; case "$f" in "$STATE"/*) mine=" (yours)";; esac      # not inside $( ): bash 3.2 can't parse a case there
+    printf "  %-12s %s%s%s%s\n" "$n" "$t" "$D" "$mine" "$N"; done
+  printf "  %snew one: veil new <name>%s\n" "$D" "$N"
+}
+cmd_new() {
+  local n="${1:-}"; case "$n" in ""|*[!a-z0-9_-]*) echo "veil new <name> (lower case letters, digits, - or _)"; return 2;; esac
+  local f="$STATE/checklists/$n.txt"; [ -f "$f" ] && { echo "exists: $f"; return 1; }
+  cat > "$f" <<EOT
+# title: $n
+# One question per line: id|question (a yes = good)|why it matters|where to change it
+${n}_example|Is two-factor sign-in on?|A stolen password alone can't get in|Settings > Security
+EOT
+  chmod 600 "$f"; echo "created $f - edit it, then: veil $n"
+}
+
+is_due() {  # id -> true if never answered, answered no, or the yes is older than DAYS
+  local prev; prev=$(answer_of "$1")
+  [ -z "$prev" ] || [ "${prev%%$'\t'*}" != yes ] || [ "$(days_since "${prev#*$'\t'}")" -ge "$DAYS" ]
+}
+due_count() {  # questions due across all checklists (prints a number)
+  local f id due=0
+  for f in $(for n in $(checklist_names); do checklist_file "$n"; done); do
+    while IFS='|' read -r id _; do
+      case "$id" in ''|\#*) continue;; esac
+      is_due "$id" && due=$((due+1))
+    done < "$f"
+  done
+  echo $due
+}
+due_line() {
+  local due; due=$(due_count)
+  [ "$due" -gt 0 ] && printf "  %s%d checklist question(s) due: %s%s\n" "$Y" "$due" "$(checklist_names | awk '{printf "%sveil %s", (NR>1?" · ":""), $0}')" "$N"
+  return 0
+}
+scan_date() { awk -F'\t' 'NR==1 {print $4}' "$LAST" 2>/dev/null; }
+
+# ---------------------------------------------------------------------------------------------------- permissions
+# The Mac's own permission databases (TCC.db): yours (Camera, Microphone, Contacts, folders...) and the system's
+# (Screen Recording, Accessibility, Full Disk Access, Input Monitoring). Copied for a moment into a private
+# folder (live databases keep recent changes in a -wal file) and read with macOS's sqlite3. Needs Full Disk Access.
+TCC_USER="$HOME/Library/Application Support/com.apple.TCC/TCC.db"
+TCC_SYS="${VEIL_ROOT:-}/Library/Application Support/com.apple.TCC/TCC.db"
+tcc_name() { case "$1" in
+  kTCCServiceScreenCapture) echo "Screen Recording";; kTCCServiceAccessibility) echo "Accessibility";;
+  kTCCServiceSystemPolicyAllFiles) echo "Full Disk Access";; kTCCServiceListenEvent) echo "Input Monitoring";;
+  kTCCServicePostEvent) echo "Accessibility (send keys)";; kTCCServiceEndpointSecurityClient) echo "Endpoint Security";;
+  kTCCServiceCamera) echo Camera;; kTCCServiceMicrophone) echo Microphone;; kTCCServiceAddressBook) echo Contacts;;
+  kTCCServiceCalendar) echo Calendars;; kTCCServiceReminders) echo Reminders;; kTCCServicePhotos) echo Photos;;
+  kTCCServiceSystemPolicyDesktopFolder) echo "Desktop folder";; kTCCServiceSystemPolicyDocumentsFolder) echo "Documents folder";;
+  kTCCServiceSystemPolicyDownloadsFolder) echo "Downloads folder";; kTCCServiceSystemPolicyNetworkVolumes) echo "Network volumes";;
+  kTCCServiceSystemPolicyRemovableVolumes) echo "Removable volumes";; kTCCServiceAppleEvents) echo "Automation";;
+  kTCCServiceBluetoothAlways) echo Bluetooth;; kTCCServiceMediaLibrary) echo "Media & Apple Music";;
+  kTCCServiceSpeechRecognition) echo "Speech Recognition";; kTCCServiceDeveloperTool) echo "Developer Tools";;
+  kTCCServiceSystemPolicyAppBundles) echo "App Management";; kTCCServiceSystemPolicyAppData) echo "Other apps' data";;
+  kTCCServiceFileProviderDomain) echo "File Provider";; kTCCServiceUserTracking) echo Tracking;;
+  *) echo "${1#kTCCService}";; esac; }
+tcc_powerful() { case "$1" in kTCCServiceScreenCapture|kTCCServiceAccessibility|kTCCServiceSystemPolicyAllFiles|kTCCServiceListenEvent|kTCCServicePostEvent) return 0;; esac; return 1; }
+tcc_rows() {  # -> service<TAB>client<TAB>client_type (0 = bundle id, 1 = path) for every allowed grant, Apple's own left out
+  have sqlite3 || return 1
+  local db d rc=1
+  d=$(mktemp -d "${TMPDIR:-/tmp}/veil.XXXXXX") || return 1; chmod 700 "$d"
+  for db in "$TCC_USER" "$TCC_SYS"; do
+    [ -r "$db" ] || continue
+    rm -f "$d"/t.db*; cp "$db" "$d/t.db" 2>/dev/null || continue
+    [ -f "$db-wal" ] && cp "$db-wal" "$d/t.db-wal" 2>/dev/null
+    tmo 5 sqlite3 -separator $'\t' "$d/t.db" "SELECT service, client, client_type FROM access WHERE auth_value IN (2,3);" 2>/dev/null && rc=0
+  done
+  rm -rf "$d"
+  return $rc
+}
+TCC_GONE=" "; TCC_HERE=" "   # remembered answers: one Spotlight lookup per app, not one per permission
+tcc_client_gone() {  # client, type -> true if that app or program is no longer on this Mac
+  if [ "$2" = 1 ]; then [ ! -e "$1" ]; return; fi
+  case "$TCC_GONE" in *" $1 "*) return 0;; esac; case "$TCC_HERE" in *" $1 "*) return 1;; esac
+  # a helper inside an installed app (com.vendor.app.helper) isn't indexed by Spotlight: also try its parent ids
+  local id="$1" k=0
+  while [ $k -lt 3 ]; do
+    if app_installed "$id"; then TCC_HERE="$TCC_HERE$1 "; return 1; fi
+    case "$id" in *.*.*) id="${id%.*}"; k=$((k+1));; *) break;; esac
+  done
+  TCC_GONE="$TCC_GONE$1 "; return 0
+}
+# tccutil only resets an app macOS can find, and macOS's lookup ignores temporary folders. So for removed apps veil
+# puts empty placeholder bundles (same id, nothing inside that runs) in ~/Applications, registers them with Launch
+# Services, waits a moment, resets, then unregisters and deletes them. Nothing is downloaded, installed or run.
+LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+tcc_reset_gone() {  # bundle ids... -> sets TCC_OK / TCC_BAD (counts) and TCC_ERR (macOS's first complaint)
+  local id dir="$HOME/Applications" made="" app n=0 left=""
+  TCC_OK=0; TCC_BAD=0; TCC_ERR=""
+  for id in "$@"; do tccutil reset All "$id" >/dev/null 2>&1 && TCC_OK=$((TCC_OK+1)) || left="$left $id"; done
+  [ -n "$left" ] || return 0
+  if [ ! -x "$LSREG" ]; then TCC_BAD=$(echo $left | wc -w | tr -d ' '); TCC_ERR="lsregister not found"; return 1; fi
+  [ -d "$dir" ] || { mkdir "$dir" && made=1; }
+  for id in $left; do
+    n=$((n+1)); app="$dir/veil placeholder $n.app"; mkdir -p "$app/Contents/MacOS"
+    cat > "$app/Contents/Info.plist" <<EOP
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>$id</string><key>CFBundleName</key><string>veil placeholder</string>
+<key>CFBundleExecutable</key><string>placeholder</string><key>CFBundlePackageType</key><string>APPL</string>
+<key>LSUIElement</key><true/>
+</dict></plist>
+EOP
+    printf '#!/bin/sh\nexit 0\n' > "$app/Contents/MacOS/placeholder"; chmod 755 "$app/Contents/MacOS/placeholder"
+    codesign -s - "$app" >/dev/null 2>&1
+    "$LSREG" -f "$app" >/dev/null 2>&1
+  done
+  sleep 2
+  n=0
+  for id in $left; do
+    n=$((n+1)); app="$dir/veil placeholder $n.app"
+    local e; if e=$(tccutil reset All "$id" 2>&1 >/dev/null); then TCC_OK=$((TCC_OK+1)); else TCC_BAD=$((TCC_BAD+1)); [ -n "$TCC_ERR" ] || TCC_ERR="$e"; fi
+    "$LSREG" -u "$app" >/dev/null 2>&1; rm -rf "$app"
+  done
+  [ -n "$made" ] && rmdir "$dir" 2>/dev/null
+  [ $TCC_BAD = 0 ]
+}
+tcc_label() { if [ "$2" = 1 ]; then basename "$1"; else echo "$1"; fi; }
+
+scan_perms() {  # called from scan_mac
+  local rows svc cl ty powerful="" stale="" n=0 lab
+  rows=$(tcc_rows) || {
+    [ -e "$TCC_USER" ] && res perms na "App permissions" "can't read (give Terminal Full Disk Access)"; return; }
+  rows=$(printf '%s\n' "$rows" | awk -F'\t' '$2 !~ /^com\.apple\./ && $2 !~ /^\/(System|usr\/libexec|usr\/sbin|usr\/bin|bin|sbin)\// && !seen[$0]++')
+  while IFS=$'\t' read -r svc cl ty; do [ -n "$cl" ] || continue
+    lab=$(tcc_label "$cl" "$ty")
+    if tcc_client_gone "$cl" "$ty"; then case " $stale " in *" $lab "*) ;; *) stale="$stale $lab";; esac
+    elif tcc_powerful "$svc" && ! ai_client "$cl"; then powerful="$powerful $(tcc_name "$svc" | tr ' ' '_'):$lab"; fi   # AI apps: scan_ai
+    n=$((n+1))
+  done <<< "$rows"
+  # macOS keeps these after an uninstall and won't let tccutil remove them for an app that isn't installed. They
+  # only come back to life if that same app (same developer signature) is reinstalled, so: information, not a warning.
+  if [ -n "$stale" ]; then res perms_stale info "Permissions kept for apps no longer installed" "$stale (they return without asking if you reinstall one)" "veil fix perms removes them"
+  else res perms_stale ok "Permissions kept for apps no longer installed" "none"; fi
+  if [ -n "$powerful" ]; then
+    res perms_powerful info "Apps that can see the screen, read every file or control the Mac" "$(printf '%s\n' $powerful | sort | awk -F: '{g=$1; gsub("_"," ",g); a[g]=a[g] (a[g]?", ":"") $2} END {for (k in a) printf "%s: %s · ", k, a[k]}' | sed 's/ · $//')" "veil perms for the full list; remove in System Settings > Privacy & Security"
+  fi
+}
+
+# ---------------------------------------------------------------------------------------------------- claude
+# Claude Desktop (and any other AI app on this Mac): the lockdown profile (Anthropic's device policy, installed as a
+# configuration profile), the Mac permissions AI apps hold, local MCP servers and extensions in Claude's config, and
+# browser extensions that talk to an AI app. What lives in the Claude account (approval mode, connectors) no program
+# can read: that's the checklist, veil claude.
+CLAUDE_DIR="$HOME/Library/Application Support/Claude"
+CLAUDE_PLIST="$HOME/Library/Preferences/com.anthropic.claudefordesktop.plist"
+
+# veil claude discover: which Claude Desktop settings are kept on this Mac (lib/claude_discover.py: names with on/off,
+# numbers and one-word modes only). Writes ~/.config/veil/claude-discovery.txt (600); changes nothing, offline.
+cmd_claude_discover() {
+  local out="$STATE/claude-discovery.txt" tmp n
+  have python3 || { echo "  needs python3 (macOS asks to install the Command Line Tools the first time you run python3, or: brew install python)"; return 1; }
+  [ -d "$CLAUDE_DIR" ] || [ -f "$CLAUDE_PLIST" ] || { echo "  Claude Desktop's settings aren't on this Mac"; return 1; }
+  printf "%s\n" "${B}veil · Claude Desktop: settings kept on this Mac$N  ${D}(names and on/off values only; offline)$N"
+  tmp="$out.tmp"; : > "$tmp"; chmod 600 "$tmp"
+  [ "${1:-}" = --deep ] && printf "  %s--deep: also the app's local databases and session folders, and its login items (can take a minute)%s\n" "$D" "$N"
+  if ! python3 "$HERE/lib/claude_discover.py" "$CLAUDE_DIR" "$CLAUDE_PLIST" ${1:+"$1"} > "$tmp" 2>/dev/null; then
+    rm -f "$tmp"; echo "  couldn't read Claude's settings (Full Disk Access for Terminal?)"; return 1; fi
+  mv "$tmp" "$out"; chmod 600 "$out"
+  n=$(grep -c ' = ' "$out")
+  printf "  %d setting(s) → %s\n" "${n:-0}" "${out/#$HOME/~}"
+}
+# veil arc: Arc → Zen (lib/arc_to_zen.py). Zen's own Arc import brings bookmarks, passwords and history, not Spaces,
+# pinned tabs or Favorites; this reads Arc's StorableSidebar.json and writes them as one bookmarks file. Offline.
+cmd_arc() {
+  have python3 || { echo "  needs python3 (macOS asks to install the Command Line Tools the first time you run python3, or: brew install python)"; return 1; }
+  printf "%s\n" "${B}veil · Arc → Zen$N  ${D}(reads Arc's sidebar, writes one bookmarks file; offline)$N"
+  python3 "$HERE/lib/arc_to_zen.py" "$@"
+}
+# veil arc version / veil arc zen. Zen's own Arc import (since Zen 1.24, src/zen/migration in Zen's source) has a
+# "Spaces and pinned tabs" option: each Arc Space becomes a Zen space with its name, icon and colour theme, with its
+# pinned tabs and folders; Arc's Favorites become Essentials. Zen writes its own format, so veil writes nothing.
+app_ver() { /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$1/Contents/Info.plist" 2>/dev/null; }
+app_path() { local d; for d in "/Applications/$1.app" "$HOME/Applications/$1.app" "/Applications/$1 Browser.app"; do [ -d "$d" ] && { echo "$d"; return 0; }; done; return 1; }
+ZEN_ARC_MIN="${ZEN_ARC_MIN:-1.24}"   # first Zen with "Spaces and pinned tabs" in its Arc import
+ver_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sed 's/[a-z].*//' | sort -t. -k1,1n -k2,2n -k3,3n | head -1)" = "$(printf '%s' "$2" | sed 's/[a-z].*//')" ]; }
+scan_zen() {  # called from scan_mac: Zen's privacy settings (lib/arc_zen.py zen-scan: values and counts only, never
+  # passwords, sites or history). Silent when Zen isn't installed. veil fix zen changes them (zen-pref, with undo).
+  have python3 || return 0
+  local id st t d f
+  while IFS=$'\t' read -r id st t d f; do
+    [ -n "$id" ] && res "$id" "$st" "$t" "$d" "$f"
+  done < <(tmo 20 python3 "$HERE/lib/arc_zen.py" zen-scan 2>/dev/null)
+}
+cmd_arc_py() {  # veil arc check|extensions|tabs|settings (lib/arc_zen.py; formats from Zen's own source)
+  have python3 || { echo "  needs python3 (macOS asks to install the Command Line Tools the first time you run python3, or: brew install python)"; return 1; }
+  python3 "$HERE/lib/arc_zen.py" "$@"
+}
+cmd_arc_version() {
+  local a z
+  a=$(app_path Arc) && printf "  Arc  %s\n" "$(app_ver "$a")" || echo "  Arc  not installed"
+  if z=$(app_path Zen); then
+    v=$(app_ver "$z"); printf "  Zen  %s\n" "$v"
+    if ver_ge "$v" "$ZEN_ARC_MIN"; then echo "  ✅ Zen imports Arc's Spaces, pinned tabs, folders and Favorites itself (veil arc zen shows how)"
+    else echo "  ⚠️  Zen older than $ZEN_ARC_MIN: update Zen (Zen > Check for Updates) to import Arc's Spaces"; fi
+  else echo "  Zen  not installed"; fi
+}
+cmd_arc_zen() {
+  printf "%s\n" "${B}veil · Arc → Zen: Spaces, pinned tabs, folders and Favorites$N  ${D}(Zen's own import; veil changes nothing)$N"
+  cmd_arc_version
+  cat <<EOF
+
+  1. Quit Arc (⌘Q). In Zen: File > Import From Another Browser… > Arc
+  2. Tick only ${B}Spaces and pinned tabs$N (bookmarks, passwords and history are already in, ticking them again can add a second copy of the bookmarks)
+  3. Import. Each Arc Space becomes a Zen space with its name, icon and colour; pinned tabs keep their folders;
+     Favorites become Essentials. Arc's unpinned (Today) tabs are not imported.
+  4. Delete the bookmarks folder "Arc Import <date>" from veil arc if you imported it (⌘⇧O), and the file on the Desktop.
+
+  Then: veil arc check (does Zen match?) · veil arc extensions · veil arc tabs (unpinned tabs) · veil arc settings (keys)
+EOF
+}
+# veil arc discover: the SHAPE of Arc's sidebar and Zen's profile (lib/arc_zen.py: field, table and column names, types,
+# counts; never URLs, titles or names), so writing Arc's Spaces into Zen's own workspaces uses the format this Zen
+# version really has. Writes ~/.config/veil/arc-discovery.txt (600); changes nothing, offline.
+cmd_arc_discover() {
+  local out="$STATE/arc-discovery.txt" tmp
+  have python3 || { echo "  needs python3 (macOS asks to install the Command Line Tools the first time you run python3, or: brew install python)"; return 1; }
+  printf "%s\n" "${B}veil · Arc → Zen: how both keep their data$N  ${D}(names and counts only; offline)$N"
+  tmp="$out.tmp"; : > "$tmp"; chmod 600 "$tmp"
+  if ! python3 "$HERE/lib/arc_zen.py" discover "$@" > "$tmp"; then rm -f "$tmp"; echo "  couldn't read it (Full Disk Access for Terminal?)"; return 1; fi
+  mv "$tmp" "$out"; chmod 600 "$out"; cat "$out"
+  printf "\n  → %s  %s(paste it to Claude to build veil arc zen)%s\n" "${out/#$HOME/~}" "$D" "$N"
+}
+CLAUDE_KEYS="computerUseEnabled isLocalDevMcpEnabled isDesktopExtensionEnabled isDesktopExtensionDirectoryEnabled isArtifactAppsEnabled"
+MANAGED="${VEIL_ROOT:-}/Library/Managed Preferences"
+AI_SEEN="$STATE/ai-seen.txt"
+# Claude Desktop settings it keeps on this Mac, in claude_desktop_config.json under "preferences" (found with
+# veil claude discover). Read with plutil, which reads JSON too. Each one replaces a checklist question.
+cj() { tmo 5 plutil -extract "preferences.$1" "${2:-raw}" -o - "$CLAUDE_DIR/claude_desktop_config.json" 2>/dev/null; }
+scan_claude_prefs() {
+  [ -f "$CLAUDE_DIR/claude_desktop_config.json" ] || return 0
+  local v g sched=""
+  # Claude's browser: may it act on any site without asking? (allowAllBrowserActions)
+  v=$(cj allowAllBrowserActions)
+  case "$v" in true) res claude_browser warn "Claude's browser: actions without asking" "on: Claude may act on any site without asking first" "Claude > Settings: turn off allowing all browser actions (stored as allowAllBrowserActions)";;
+    false) res claude_browser ok "Claude's browser: actions without asking" "off: it asks per site";; esac
+  # the gate that unlocks the mode where Claude skips all approvals (bypassPermissionsGateByAccount, per account)
+  g=$(cj bypassPermissionsGateByAccount json)
+  if [ -n "$g" ]; then case "$g" in *true*) res claude_bypass warn "Claude: skip-all-approvals mode" "unlocked for an account on this Mac" "Claude > Settings: turn off bypassing permissions";;
+    *) res claude_bypass ok "Claude: skip-all-approvals mode" "locked";; esac; fi
+  # Claude in Chrome, as Claude's own setting (the extension itself is under "Browser extensions that talk to an AI app")
+  v=$(cj chromeExtensionEnabled)
+  case "$v" in true) res claude_chrome info "Claude in Chrome" "on: it acts in your real Chrome, with your sign-ins" "Claude > Settings: turn it off if you don't use it";;
+    false) res claude_chrome ok "Claude in Chrome" "off";; esac
+  # folders connected to chats started from your other devices (remoteChatFolderGrants: chat -> folders)
+  if have python3; then
+    v=$(python3 -c 'import json,sys
+g=json.load(open(sys.argv[1])).get("preferences",{}).get("remoteChatFolderGrants",{}) or {}
+f=set(x for c in g.values() if isinstance(c,dict) for x in c.get("folders",[]) if isinstance(x,str))
+print(len(g), len(f))' "$CLAUDE_DIR/claude_desktop_config.json" 2>/dev/null)
+    case "$v" in "0 0"|"") ;; *) res claude_folders info "Claude: folders opened to chats from your other devices" "${v#* } folder(s) across ${v%% *} chat(s)" "remove the ones you're done with in each chat's connected folders";; esac
+  fi
+  # scheduled tasks: on or off here; each task's approval mode lives in the account (veil claude asks about it)
+  # approval mode, from the sessions Claude keeps on this Mac (lib/claude_sessions.py): "default" is Manual mode,
+  # "plan" only reads; acceptEdits, auto and bypassPermissions act without asking first
+  local ss t b sbad sok mem
+  if have python3 && [ -d "$CLAUDE_DIR/local-agent-mode-sessions" ]; then
+    ss=$(tmo 60 python3 "$HERE/lib/claude_sessions.py" "$CLAUDE_DIR" 30 2>/dev/null)
+    t=$(printf '%s\n' "$ss" | awk -F'\t' '$1=="chat"' | grep -c .)
+    if [ "$t" -gt 0 ]; then
+      b=$(printf '%s\n' "$ss" | awk -F'\t' '$1=="chat" && $3!="default" && $3!="plan" {c[$3]++} END {for (m in c) printf "%s%d in %s", (n++ ? ", " : ""), c[m], m}')
+      if [ -z "$b" ]; then res claude_mode ok "Claude: approval mode in your sessions" "Manual in all $t from the last 30 days"
+      else res claude_mode warn "Claude: approval mode in your sessions" "$b, of $t from the last 30 days (Manual is stored as default)" "the mode selector next to the send button: Manually approve"; fi
+    fi
+    sched=$(printf '%s\n' "$ss" | awk -F'\t' '$1=="scheduled" && !seen[$2]++')     # newest run of each task
+    if [ -n "$sched" ]; then
+      sbad=$(printf '%s\n' "$sched" | awk -F'\t' '$3!="default" && $3!="plan" {printf "%s%s: %s", (n++ ? ", " : ""), ($2 == "" ? "unnamed" : $2), $3}')
+      sok=$(printf '%s\n' "$sched" | awk -F'\t' '($3=="default" || $3=="plan") {printf "%s%s", (n++ ? ", " : ""), ($2 == "" ? "unnamed" : $2)}')
+      if [ -z "$sbad" ]; then res claude_scheduled ok "Claude scheduled tasks: approval mode" "Manual (last run of each, 30 days): $sok"
+      else res claude_scheduled warn "Claude scheduled tasks: approval mode" "acting without asking: $sbad${sok:+ · Manual: $sok}" "Scheduled in the sidebar > the task > approval mode: Manually approve"; fi
+    fi
+    mem=$(printf '%s\n' "$ss" | awk -F'\t' '$5!="" {print $5; exit}')
+    case "$mem" in true) res claude_memory info "Claude memory" "on (as of your newest session): Claude keeps notes about you across chats" "Claude's settings (memory), if you don't want it";;
+      false) res claude_memory ok "Claude memory" "off (as of your newest session)";; esac
+  fi
+  if [ -z "$sched" ]; then
+    case "$(cj coworkScheduledTasksEnabled)$(cj ccdScheduledTasksEnabled)" in *true*) res claude_scheduled info "Claude scheduled tasks" "on, none ran in the last 30 days";; esac
+  fi
+  # open at login: macOS's login-items list (sfltool, needs an administrator; read only when sudo needs no password
+  # right now, e.g. during veil all or veil fix). Otherwise the last value read is shown, with its date.
+  local li
+  li=$(tmo 15 sudo -n sfltool dumpbtm 2>/dev/null | awk '/^ *#[0-9]+:/ {if (r ~ /Identifier: *[0-9]*\.?com\.anthropic\.claudefordesktop *\n/ && match(r, /Disposition: *\[[a-z]+/)) {print substr(r, RSTART, RLENGTH); exit} r=""} {r = r $0 "\n"}
+    END {if (r ~ /Identifier: *[0-9]*\.?com\.anthropic\.claudefordesktop *\n/ && match(r, /Disposition: *\[[a-z]+/)) print substr(r, RSTART, RLENGTH)}')
+  case "$li" in
+    *enabled) res claude_login info "Claude opens at login" "yes (read $(today)): it's always running, so always reachable from your other devices" "System Settings > General > Login Items, if you don't want that";;
+    *disabled) res claude_login ok "Claude opens at login" "no (read $(today))";;
+    *) li=$(awk -F'\t' '$1=="claude_login" {print $2 "\t" $5}' "$LAST" 2>/dev/null)
+       [ -n "$li" ] && res claude_login "${li%%$'\t'*}" "Claude opens at login" "${li#*$'\t'}";;
+  esac
+}
+ai_client() {  # bundle id or path -> true if it belongs to an AI app
+  case "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" in *anthropic*|*claude*|*openai*|*chatgpt*|*perplexity*|*raycast*) return 0;; esac; return 1; }
+ai_strong() { tcc_powerful "$1" || [ "$1" = kTCCServiceAppleEvents ]; }   # for an AI app, controlling other apps counts too
+claude_here() { [ -d "${VEIL_ROOT:-}/Applications/Claude.app" ] || [ -d "$HOME/Applications/Claude.app" ] || [ -d "$CLAUDE_DIR" ]; }
+claude_pol() {  # policy key -> its value from the installed profile (per user first, then for the whole Mac)
+  local v; v=$(rd "$MANAGED/${USER:-$(id -un)}/com.anthropic.claudefordesktop" "$1")
+  [ -n "$v" ] || v=$(rd "$MANAGED/com.anthropic.claudefordesktop" "$1"); printf '%s' "$v"; }
+pol_off() { case "$(claude_pol "$1")" in 0|false) return 0;; esac; return 1; }
+pol_name() { case "$1" in computerUseEnabled) echo "computer use";; isLocalDevMcpEnabled) echo "local MCP servers";;
+  isDesktopExtensionEnabled) echo "extensions";; isDesktopExtensionDirectoryEnabled) echo "extension directory";;
+  isArtifactAppsEnabled) echo "artifact apps";; *) echo "$1";; esac; }
+claude_pol_missing() { local k m=""; for k in $CLAUDE_KEYS; do pol_off "$k" || m="$m $k"; done; printf '%s' "$m"; }
+claude_mcp() {  # names of the local MCP servers in Claude's config (top-level keys of mcpServers)
+  local f="$CLAUDE_DIR/claude_desktop_config.json"; [ -f "$f" ] || return 0
+  tmo 5 plutil -extract mcpServers xml1 -o - "$f" 2>/dev/null | awk '/^\t<key>/ {sub(/^\t<key>/, ""); sub(/<\/key>$/, ""); printf "%s%s", (n++ ? " " : ""), $0}'
+}
+claude_ext() { local x n=""; for x in "$CLAUDE_DIR/Claude Extensions"/*; do [ -e "$x" ] && n="$n $(basename "$x")"; done; printf '%s' "${n# }"; }
+ai_bridges() {  # browser:host for every native-messaging host (a browser extension's way into an app) that belongs to an AI app
+  local b d f n l out=""
+  for b in "Google/Chrome" "Google/Chrome Beta" "BraveSoftware/Brave-Browser" "Microsoft Edge" "Arc/User Data" "Chromium" "Vivaldi" "Mozilla"; do
+    d="$HOME/Library/Application Support/$b/NativeMessagingHosts"
+    for f in "$d"/*.json; do [ -f "$f" ] || continue; n=$(basename "$f" .json); ai_client "$n" || continue
+      case "$b" in Google/Chrome) l=Chrome;; "Google/Chrome Beta") l="Chrome Beta";; Brave*) l=Brave;; Microsoft*) l=Edge;; Arc*) l=Arc;; Mozilla) l=Firefox;; *) l="$b";; esac
+      out="$out $l:$n"; done
+  done; printf '%s' "${out# }"
+}
+ai_grants() {  # service<TAB>client<TAB>type for every permission an AI app holds (fails if the databases can't be read)
+  local rows; rows=$(tcc_rows) || return 1
+  printf '%s\n' "$rows" | awk -F'\t' '!seen[$0]++' | while IFS=$'\t' read -r svc cl ty; do
+    [ -n "$cl" ] && ai_client "$cl" && printf '%s\t%s\t%s\n' "$svc" "$cl" "$ty"; done; return 0
+}
+ai_fp() {  # what nudge compares: one line per grant, MCP server, extension and browser bridge (grants only if readable)
+  local g x
+  if g=$(ai_grants); then echo "tcc-readable"; printf '%s\n' "$g" | awk -F'\t' 'NF {print "grant " $1 " " $2}'; fi
+  for x in $(claude_mcp); do echo "mcp $x"; done
+  for x in $(claude_ext | tr ' ' '_'); do echo "extension $x"; done
+  for x in $(ai_bridges); do echo "bridge $x"; done
+}
+
+scan_ai() {  # called from scan_mac
+  local miss k list="" mcp ext g svc cl ty strong="" other="" keptp="" br
+  if claude_here; then
+    miss=$(claude_pol_missing)
+    if [ -z "$miss" ]; then res claude_policy ok "Claude Desktop lockdown profile" "on: computer use, local MCP servers, extensions and artifact apps off"
+    else for k in $miss; do list="$list${list:+, }$(pol_name "$k")"; done
+      res claude_policy warn "Claude Desktop lockdown profile" "not turning off: $list" "veil fix claude"; fi
+    mcp=$(claude_mcp)
+    if [ -n "$mcp" ]; then
+      if pol_off isLocalDevMcpEnabled; then res claude_mcp ok "Claude Desktop local MCP servers" "listed but blocked by the profile: $mcp"
+      else res claude_mcp warn "Claude Desktop local MCP servers" "run with your access to files and network: $mcp" "Claude > Settings > Developer: remove the ones you don't use"; fi
+    fi
+    ext=$(claude_ext)
+    if [ -n "$ext" ]; then
+      if pol_off isDesktopExtensionEnabled; then res claude_ext ok "Claude Desktop extensions" "installed but blocked by the profile: $ext"
+      else res claude_ext warn "Claude Desktop extensions" "installed and allowed to run: $ext" "Claude > Settings > Extensions: remove the ones you don't use"; fi
+    fi
+  fi
+  if g=$(ai_grants); then
+    while IFS=$'\t' read -r svc cl ty; do [ -n "$cl" ] || continue
+      if kept ai_perms "$(tcc_name "$svc"): $cl"; then keptp="$keptp${keptp:+ · }$(tcc_name "$svc"): $(tcc_label "$cl" "$ty")"
+      elif ai_strong "$svc"; then strong="$strong${strong:+ · }$(tcc_name "$svc"): $(tcc_label "$cl" "$ty")"
+      else other="$other${other:+ · }$(tcc_name "$svc"): $(tcc_label "$cl" "$ty")"; fi
+    done <<< "$g"
+    if [ -n "$strong" ]; then res ai_perms warn "Claude & AI apps: Mac permissions" "can see the screen, control the Mac or read every file: $strong${other:+ · also $other}${keptp:+ · kept by you: $keptp}" "veil fix claude (each one asks again next time)"
+    elif [ -n "$keptp" ]; then res ai_perms ok "Claude & AI apps: Mac permissions" "kept by you: $keptp${other:+ · also $other}"
+    elif [ -n "$other" ]; then res ai_perms ok "Claude & AI apps: Mac permissions" "nothing powerful; $other" "veil fix claude to take one back"
+    elif claude_here; then res ai_perms ok "Claude & AI apps: Mac permissions" "none: each has to ask"; fi
+  elif claude_here; then res ai_perms na "Claude & AI apps: Mac permissions" "can't read (give Terminal Full Disk Access)"; fi
+  br=$(ai_bridges)
+  [ -n "$br" ] && res ai_bridges info "Browser extensions that talk to an AI app" "$br" "remove the extension in that browser if you don't use it"
+  scan_claude_prefs
+  ai_fp | sort > "$AI_SEEN" 2>/dev/null; chmod 600 "$AI_SEEN" 2>/dev/null
+  return 0
+}
+ai_new() {  # lines in the current state that weren't there at the last scan (grants compared only when both were readable)
+  [ -f "$AI_SEEN" ] || return 0
+  local now; now=$(ai_fp | sort)
+  if grep -qx tcc-readable "$AI_SEEN" && printf '%s\n' "$now" | grep -qx tcc-readable; then
+    printf '%s\n' "$now" | comm -13 "$AI_SEEN" - | grep -v '^tcc-readable$'
+  else printf '%s\n' "$now" | grep -Ev '^(grant |tcc-readable$)' | comm -13 <(grep -Ev '^(grant |tcc-readable$)' "$AI_SEEN") -; fi
+}
+
+claude_profile() {  # writes the lockdown profile (same identifier as before, so installing it replaces the old one)
+  local u1 u2; u1=$(uuidgen 2>/dev/null || echo CC8412A5-FDD1-492D-B313-D061DCE7BEE0); u2=$(uuidgen 2>/dev/null || echo 67CED999-BB97-4FE7-861D-3D543AD095AB)
+  cat > "$1" <<EOP
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>PayloadDisplayName</key><string>Claude Desktop Lockdown</string>
+<key>PayloadDescription</key><string>Turns off computer use, local MCP servers, desktop extensions and artifact apps in Claude Desktop. Made by veil.</string>
+<key>PayloadIdentifier</key><string>local.claude.lockdown</string>
+<key>PayloadUUID</key><string>$u1</string>
+<key>PayloadType</key><string>Configuration</string><key>PayloadScope</key><string>System</string><key>PayloadVersion</key><integer>1</integer>
+<key>PayloadContent</key><array><dict>
+  <key>PayloadType</key><string>com.apple.ManagedClient.preferences</string>
+  <key>PayloadIdentifier</key><string>local.claude.lockdown.prefs</string>
+  <key>PayloadUUID</key><string>$u2</string><key>PayloadVersion</key><integer>1</integer>
+  <key>PayloadContent</key><dict><key>com.anthropic.claudefordesktop</key><dict><key>Forced</key><array><dict>
+    <key>mcx_preference_settings</key><dict>
+$(for k in $CLAUDE_KEYS; do printf '      <key>%s</key><false/>\n' "$k"; done)
+    </dict></dict></array></dict></dict>
+</dict></array>
+</dict></plist>
+EOP
+  chmod 600 "$1"
+}
+# ---------------------------------------------------------------------------------------------------- fix
+# veil fix [--dry-run] [what...]: detect → dry run → approve → fix → verify.
+#   1 detect   a fresh scan (what: only those checks, e.g. veil fix firewall, veil fix claude)
+#   2 dry run  every change as the command veil will run, and the command that undoes it. Nothing is changed yet.
+#   3 approve  one question: Enter = every change not marked "pick", numbers = only those (1 3 5-7), a = all, n = none
+#   4 fix      your password once if a change needs it. Output and exit codes go to ~/.config/veil/fixes/<time>/log.txt,
+#              the undo commands (newest first) to undo.sh beside it, with any backup or moved file
+#   5 verify   a second scan: each change ✅ fixed or ❌ still open, with the reason. It becomes the last scan.
+# What no command can change (Recovery mode, your iPhone in Finder, choices only you can make) is listed after the
+# plan, each with why and where to do it.
+pane() { open "x-apple.systempreferences:$1" 2>/dev/null || open -b com.apple.systempreferences; }
+FIRE=/usr/libexec/ApplicationFirewall/socketfilterfw
+HISTPAT='(password|passwd|token|secret|api[_-]?key)[=: ]+[^ $]{6,}'
+PN=0; MN=0
+padd() {  # id, what, command, undo ("# ..." when it can't be undone), probe (the item as the scan names it), flags: sudo tty pick batch
+  P_ID[$PN]="$1"; P_DESC[$PN]="$2"; P_CMD[$PN]="$3"; P_UNDO[$PN]="$4"; P_PROBE[$PN]="${5:-}"; P_FL[$PN]=" ${6:-} "
+  P_SHOW[$PN]=""; P_CHK[$PN]=""; P_WHY[$PN]=""; P_RC[$PN]=""; P_ERR[$PN]=""; PN=$((PN+1)); }
+pshow() { P_SHOW[$((PN-1))]="$1"; }   # what the dry run shows when the command is one of veil's own helpers
+pchk() { P_CHK[$((PN-1))]="$1"; }     # a test that is true once that change is done (used instead of the scan's status)
+pwhy() { P_WHY[$((PN-1))]="$1"; }    # the likely reason if the scan still finds it after the command ran
+mnote() { M_TXT[$MN]="$1"; MN=$((MN+1)); }
+qq() {  # one shell word, quoted only when it needs it, so the dry run reads like what you would type
+  case "$1" in "") printf "''";; *[!A-Za-z0-9_./:@%+=,-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")";; *) printf '%s' "$1";; esac; }
+def_undo() {  # [sudo] [-currentHost] domain key -> the defaults command that puts today's value back (or deletes it)
+  local s="" h="" t v
+  [ "$1" = sudo ] && { s="sudo "; shift; }
+  [ "$1" = -currentHost ] && { h="-currentHost "; shift; }
+  if ! v=$(defaults $h read "$1" "$2" 2>/dev/null); then printf '%sdefaults %sdelete %s %s' "$s" "$h" "$(qq "$1")" "$(qq "$2")"; return; fi
+  t=$(defaults $h read-type "$1" "$2" 2>/dev/null)
+  case "$t" in *boolean*) t=-bool; [ "$v" = 1 ] && v=true || v=false;; *integer*) t=-int;; *float*) t=-float;; *) t=-string;; esac
+  printf '%sdefaults %swrite %s %s %s %s' "$s" "$h" "$(qq "$1")" "$(qq "$2")" "$t" "$(qq "$v")"
+}
+stat_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null; }   # GNU first: its -f means something else
+tl() { printf '%s' "$1" | sed "s#'$HOME/#~/'#g; s#^$HOME#~#; s# $HOME# ~#g"; }   # paths in your home shown with ~
+ts_bin() { if have tailscale; then echo tailscale; elif [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then echo /Applications/Tailscale.app/Contents/MacOS/Tailscale; fi; }
+fx_quit() {  # app -> asks it to quit (like ⌘Q) and waits up to 10 s; fails if it is still open
+  local i=0; pgrep -x "$1" >/dev/null 2>&1 || return 0
+  osascript -e "tell application \"$1\" to quit" >/dev/null 2>&1
+  while pgrep -x "$1" >/dev/null 2>&1; do i=$((i+1)); [ $i -gt 20 ] && { echo "$1 didn't quit (a dialog or unsaved work?)" >&2; return 1; }; sleep 0.5; done
+}
+fx_wait() { local a; printf "    %s%s, then Enter%s " "$B" "$1" "$N"; read -r a </dev/tty; }
+CLAUDE_CFG="$CLAUDE_DIR/claude_desktop_config.json"
+fx_claude_pref() {  # key json-value backup: Claude quit, a copy kept, preferences.<key> set (for a per-account map: every
+  local was=""      # account's entry), Claude reopened if it was open
+  have python3 || { echo "needs python3" >&2; return 1; }
+  pgrep -x Claude >/dev/null 2>&1 && was=1
+  fx_quit Claude || return 1
+  cp -p "$CLAUDE_CFG" "$3" && chmod 600 "$3" || return 1
+  python3 - "$CLAUDE_CFG" "$1" "$2" <<'EOP' || return 1
+import json, os, sys
+p, k, v = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+d = json.load(open(p))
+pr = d.setdefault("preferences", {})
+pr[k] = {a: v for a in pr[k]} if isinstance(pr.get(k), dict) else v
+t = p + ".veil"
+with open(t, "w") as f:
+    json.dump(d, f, indent=2)
+os.chmod(t, os.stat(p).st_mode & 0o777)
+os.replace(t, p)
+EOP
+  [ -z "$was" ] || open -a Claude 2>/dev/null
+  return 0
+}
+secret_files() {  # the well-known secret files plus every file in SECRET_DIRS, one per line
+  local f d
+  for f in "$HOME"/.ssh/id_* "$HOME"/.ssh/config "$HOME/.aws/credentials" "$HOME/.netrc" "$HOME/.docker/config.json" \
+           "$HOME/.kube/config" "$HOME/.config/gh/hosts.yml" "$HOME/.npmrc" "$HOME/.pypirc" "$HOME/.git-credentials"; do
+    case "$f" in *.pub) continue;; esac; [ -f "$f" ] && printf '%s\n' "$f"; done
+  for d in $SECRET_DIRS; do [ -d "$d" ] && find "$d" -type f 2>/dev/null; done
+}
+fix_ids() {  # what the person typed -> check ids
+  case "$1" in firewall) echo "firewall stealth";; updates) echo secupdates;; analytics) echo "analytics analytics3p";;
+    sharing) echo "ssh_server airplay";; icloud) echo icloud_desktop;; perms) echo perms_stale;; mail) echo "mail_privacy mail_rules";;
+    zen) echo "zen_etp zen_https zen_doh zen_telemetry zen_gpc zen_webrtc zen_prefetch zen_suggest zen_passsave zen_autofill zen_askperms zen_referer zen_netcheck zen_ublock zen_containers zen_passwords";;
+    claude) echo "claude_policy claude_mcp claude_ext claude_browser claude_bypass claude_mode claude_scheduled ai_perms";; *) echo "$1";; esac; }
+due_names() {  # checklists with a question due -> "veil iphone veil claude"
+  local k f i
+  for k in $(checklist_names); do f=$(checklist_file "$k")
+    while IFS='|' read -r i _; do
+      case "$i" in ''|\#*) continue;; esac
+      if is_due "$i"; then printf 'veil %s  ' "$k"; break; fi
+    done < "$f"
+  done
+}
+
+SWITCH_SHOW="privacy.containers.switchDuringNavigation.enabled = true"   # Firefox 161's own site-to-container switching
+fix_plan() {  # IDS... (a scan) + WANT -> P_* (changes) and M_TXT (what veil can't change, with why)
+  local i id det x f k u s n p lab svc cl ty rows seen="" dns="" tsfix="" ME="${USER:-$(id -un)}" uid
+  uid=$(id -u)
+  for i in "${!IDS[@]}"; do
+    id="${IDS[$i]}"; det="${INFOS[$i]}"
+    [ -z "$WANT" ] || case " $WANT " in *" $id "*) ;; *) continue;; esac
+    case "${STS[$i]}" in ok|na) continue;; info) [ "$id" = perms_stale ] || continue;; esac
+    case "$id" in
+      filevault) padd filevault "Turn FileVault on. macOS asks your login password and shows a recovery key: keep it somewhere safe" \
+                   "sudo fdesetup enable -user $(qq "$ME")" "sudo fdesetup disable" "" "sudo tty";;
+      firewall) padd firewall "Turn the firewall on" "sudo $FIRE --setglobalstate on" "sudo $FIRE --setglobalstate off" "" sudo;;
+      stealth) padd stealth "Turn firewall stealth mode on (the Mac stops answering pings and probes)" \
+                 "sudo $FIRE --setstealthmode on" "sudo $FIRE --setstealthmode off" "" sudo;;
+      gatekeeper) padd gatekeeper "Turn Gatekeeper on" "sudo spctl --master-enable" "sudo spctl --master-disable" "" sudo;;
+      sip) mnote "System Integrity Protection: only Recovery mode can turn it on (csrutil enable there)";;
+      secupdates) f=/Library/Preferences/com.apple.SoftwareUpdate
+        padd secupdates "Install security responses and system files automatically" \
+          "sudo defaults write $f CriticalUpdateInstall -bool true" "$(def_undo sudo $f CriticalUpdateInstall)" "" sudo;;
+      screenlock) x=$(tmo 5 sysadminctl -screenLock status 2>&1 | sed -n 's/.*screenLock delay is \([0-9][0-9]*\) seconds.*/\1/p' | head -1)
+        if [ "$det" = off ] || [ -z "$x" ]; then u="sysadminctl -screenLock off -password -"; else u="sysadminctl -screenLock $x seconds -password -"; fi
+        padd screenlock "Ask for your password right after sleep or the screen saver (macOS asks your login password to change it)" \
+          "sysadminctl -screenLock immediate -password -" "$u" "" tty;;
+      analytics|analytics3p) f="/Library/Application Support/CrashReporter/DiagnosticMessagesHistory.plist"
+        if [ "$id" = analytics ]; then k=AutoSubmit; x="Stop sharing Mac analytics with Apple"; else k=ThirdPartyDataSubmit; x="Stop sharing crash data with app developers"; fi
+        padd "$id" "$x" "sudo defaults write $(qq "$f") $k -bool false" "$(def_undo sudo "$f" $k)" "" sudo;;
+      ads) padd ads "Turn personalised Apple ads off" "defaults write com.apple.AdLib allowApplePersonalizedAdvertising -bool false" \
+             "$(def_undo com.apple.AdLib allowApplePersonalizedAdvertising)";;
+      siri) padd siri "Turn Improve Siri & Dictation off (no audio samples to Apple)" \
+              "defaults write com.apple.assistant.support 'Siri Data Sharing Opt-In Status' -int 2" \
+              "$(def_undo com.apple.assistant.support 'Siri Data Sharing Opt-In Status')";;
+      airdrop) padd airdrop "Set AirDrop to Contacts Only" "defaults write com.apple.sharingd DiscoverableMode -string 'Contacts Only'; killall sharingd" \
+                 "$(def_undo com.apple.sharingd DiscoverableMode); killall sharingd";;
+      airplay) padd airplay "Turn AirPlay Receiver off (Apple's setting is spelled Reciever; Control Center restarts to pick it up)" \
+                 "defaults -currentHost write com.apple.controlcenter AirplayRecieverEnabled -bool false; killall ControlCenter" \
+                 "$(def_undo -currentHost com.apple.controlcenter AirplayRecieverEnabled); killall ControlCenter";;
+      ssh_server) padd ssh_server "Turn Remote Login (ssh into this Mac) off" "sudo systemsetup -f -setremotelogin off" "sudo systemsetup -f -setremotelogin on" "" sudo;;
+      history) for f in "$HOME/.zsh_history" "$HOME/.bash_history"; do [ -f "$f" ] || continue
+          n=$(grep -aciE "$HISTPAT" "$f"); [ "${n:-0}" -gt 0 ] || continue
+          padd history "Delete the $n line(s) in ${f/#$HOME/~} that look like a password or token (the rest stays; open terminals keep theirs until closed)" \
+            "(umask 077; grep -aivE $(qq "$HISTPAT") $(qq "$f") > $(qq "$f.veil")); [ \$? -lt 2 ] && cat $(qq "$f.veil") > $(qq "$f"); rm -f $(qq "$f.veil")" \
+            "# can't be undone: a copy would keep the secrets"
+          pchk "! grep -qaiE $(qq "$HISTPAT") $(qq "$f")"
+        done;;
+      secrets_mode) while IFS= read -r f; do [ -n "$f" ] || continue
+          [ -n "$(find "$f" \( -perm -g=r -o -perm -o=r \) 2>/dev/null)" ] || continue
+          x=$(stat_mode "$f")
+          padd secrets_mode "Make ${f/#$HOME/~} readable only by you (now ${x:-?})" "chmod go-rwx $(qq "$f")" "chmod ${x:-644} $(qq "$f")" "${f/#$HOME/~}"
+        done <<< "$(secret_files)";;
+      ssh_keys) for k in "$HOME"/.ssh/id_* "$HOME"/.ssh/*key*; do
+          [ -f "$k" ] || continue; case "$k" in *.pub|*known_hosts*|*config*|*_sk) continue;; esac
+          case "$seen" in *"|$k|"*) continue;; esac; seen="$seen|$k|"
+          head -c 40 "$k" 2>/dev/null | grep -q "PRIVATE KEY" || continue
+          tmo 5 ssh-keygen -y -P "" -f "$k" </dev/null >/dev/null 2>&1 || continue
+          kept ssh_keys "$(basename "$k")" && continue
+          padd ssh_keys "Add a passphrase to ~/.ssh/$(basename "$k") (you type it twice). Leave it if a program uses this key unattended" \
+            "ssh-keygen -p -f $(qq "$k")" "ssh-keygen -p -f $(qq "$k") -N ''" "$(basename "$k")" "tty pick"
+        done;;
+      perms_stale) rows=$(tcc_rows) || { mnote "Permissions kept for removed apps: can't read the permission databases (Full Disk Access for Terminal)"; continue; }
+        for cl in $(printf '%s\n' "$rows" | awk -F'\t' '$2 !~ /^com\.apple\./ && $3 == 0 {print $2}' | sort -u); do
+          tcc_client_gone "$cl" 0 || continue
+          padd perms_stale "Remove the permissions macOS kept for $cl (no longer installed)" "tcc_reset_gone $(qq "$cl")" \
+            "# can't be undone: if you reinstall it, it asks again" "$cl" batch
+          pshow "tccutil reset All $cl   (macOS only resets an app it can find, so an empty placeholder with that id is registered for a moment)"
+        done
+        x=$(printf '%s\n' "$rows" | awk -F'\t' '$3 == 1 {print $2}' | sort -u | while IFS= read -r p; do [ -n "$p" ] && [ ! -e "$p" ] && printf ' %s' "$(basename "$p")"; done)
+        [ -z "$x" ] || mnote "Permissions kept for programs that are gone:$x. tccutil only takes app ids: System Settings > Privacy & Security";;
+      stale) while IFS=$'\t' read -r p x; do [ -n "$p" ] || continue
+          f="$FXDIR/moved$p"; u=""; s=""
+          case "$p" in */LaunchDaemons/*.plist) lab=$(pl "$p" Label); u="sudo launchctl bootout system/$(qq "${lab:-$(basename "$p" .plist)}") 2>/dev/null; ";;
+            */LaunchAgents/*.plist) lab=$(pl "$p" Label); u="launchctl bootout gui/$uid/$(qq "${lab:-$(basename "$p" .plist)}") 2>/dev/null; ";; esac
+          [ -w "$(dirname "$p")" ] || s=sudo; case "$u" in sudo*) s=sudo;; esac
+          padd stale "Move ${p/#$HOME/~} out of the way ($x)" \
+            "${u}mkdir -p $(qq "$(dirname "$f")") && { mv $(qq "$p") $(qq "$f") 2>/dev/null || sudo mv $(qq "$p") $(qq "$f"); }" \
+            "${s:+sudo }mkdir -p $(qq "$(dirname "$p")") && ${s:+sudo }mv $(qq "$f") $(qq "$p")" "" "$s"
+          pchk "[ ! -e $(qq "$p") ]"
+        done < <(stale_items 2>/dev/null | with_programs | awk -F'\t' '{ print (($1 ~ /\/Launch(Agents|Daemons)\//) ? 0 : 1) "\t" $0 }' | sort -s -t$'\t' -k1,1 | cut -f2-);;
+      autostart_risky) for lab in $det; do p=""
+          for f in "$HOME/Library/LaunchAgents/$lab.plist" "$SYS/Library/LaunchAgents/$lab.plist" "$SYS/Library/LaunchDaemons/$lab.plist"; do [ -f "$f" ] && { p="$f"; break; }; done
+          [ -n "$p" ] || continue
+          k=$(pl "$p" Label); k="${k:-$lab}"
+          case "$p" in */LaunchDaemons/*) u=system; s="sudo ";; *) u="gui/$uid"; s="";; esac
+          padd autostart_risky "Switch $lab off: it stays installed but no longer starts by itself (its app may need it)" \
+            "${s}launchctl bootout $u/$(qq "$k") 2>/dev/null; ${s}launchctl disable $u/$(qq "$k")" \
+            "${s}launchctl enable $u/$(qq "$k"); ${s}launchctl bootstrap $u $(qq "$p")" "$lab" "pick ${s:+sudo}"
+        done;;
+      ios_backup) for p in "$HOME/Library/Application Support/MobileSync/Backup"/*; do
+          [ -f "$p/Manifest.plist" ] && [ "$(pl "$p/Manifest.plist" IsEncrypted)" = false ] || continue
+          x="$(pl "$p/Info.plist" "Device Name"), $(pl "$p/Info.plist" "Last Backup Date")"
+          padd ios_backup "Move the unencrypted backup of $x to the Trash (make an encrypted one first if you need it)" \
+            "mv $(qq "$p") ~/.Trash/ 2>/dev/null || sudo mv $(qq "$p") ~/.Trash/" "mv ~/.Trash/$(qq "$(basename "$p")") $(qq "$p")" "" "pick sudo"
+          pchk "[ ! -e $(qq "$p") ]"
+        done
+        mnote "iPhone backups: encrypting one needs your iPhone and Finder (your iPhone > Encrypt local backup); veil can only move unencrypted ones out";;
+      mail_privacy) p="$HOME/Library/Group Containers/group.com.apple.mail/Library/Preferences/group.com.apple.mail"
+        x=$(rd "$p" LoadRemoteContent-v2)
+        case "$x" in ''|*[!0-9]*) mnote "Mail: Protect Mail Activity: can't read the setting; Mail > Settings > Privacy"; continue;; esac
+        padd mail_privacy "Turn Mail's Protect Mail Activity on: Mail quits, one number goes from $x to $((x & ~8)), Mail reopens. Apple doesn't document it: check Mail > Settings > Privacy afterwards" \
+          "fx_quit Mail && defaults write $(qq "$p") LoadRemoteContent-v2 -int $((x & ~8)) && open -a Mail" \
+          "defaults write $(qq "$p") LoadRemoteContent-v2 -int $x" "" pick;;
+      mail_rules) mnote "Mail rules ($det): veil can't tell a rule you made from one someone added: Mail > Settings > Rules";;
+      icloud_desktop) mnote "iCloud Desktop & Documents: macOS has no command for it, and switching it off leaves the files in iCloud: System Settings > Apple Account > iCloud > Drive";;
+      code_cloud) mnote "Code folders in a synced cloud folder ($det): moving them breaks open projects and paths, so that's yours to do";;
+      listening) mnote "Apps listening on the network ($det): only you know which should be reachable from other devices; quit the app or turn its server off";;
+      dns) dns=1;;
+      tailscale) x=$(ts_bin)
+        case "$det" in connected*) tsfix=1; padd tailscale "Use Tailscale DNS again (an update switched it off)" "$(qq "$x") set --accept-dns=true" "$(qq "$x") set --accept-dns=false";;
+          *) mnote "Tailscale: not connected. veil can't sign in for you: open Tailscale and connect";; esac;;
+      claude_policy) f="$STATE/claude-lockdown.mobileconfig"
+        padd claude_policy "Install the Claude lockdown profile (${det#not turning off: } off). veil writes and opens it; macOS needs you to click Install, then reopen Claude" \
+          "claude_profile $(qq "$f") && open $(qq "$f") && pane com.apple.Profiles-Settings.extension && fx_wait 'Click Install in System Settings > General > Device Management'" \
+          "# System Settings > General > Device Management > Claude Desktop Lockdown > −" "" tty
+        pshow "write ${f/#$HOME/~} · open it · open Device Management · wait for you to click Install"
+        pwhy "the profile isn't installed: click Install in System Settings > General > Device Management, then veil fix claude";;
+      claude_mode|claude_scheduled) mnote "${TITLES[$i]} ($det): it's chosen in Claude, per chat and per task, and veil doesn't change it there: ${FIXES[$i]}";;
+      zen_etp|zen_https|zen_doh|zen_telemetry|zen_gpc|zen_webrtc|zen_prefetch|zen_suggest|zen_passsave|zen_autofill|zen_askperms|zen_referer|zen_netcheck)
+        s=""; u=""; for f in $(python3 "$HERE/lib/arc_zen.py" zen-fix-args "$id"); do s="$s $(qq "$f")"; u="$u ${f%%=*}"; done
+        case "$id" in zen_etp) x="Strict";; zen_https) x="on in all windows";; zen_doh) x="Increased: falls back to your DNS, so local names keep working";;
+          zen_gpc) x="on";; zen_webrtc) x="only your public address";; zen_prefetch) x="off (pages may open a little slower)";;
+          zen_suggest) x="off (no suggestions while you type)";;
+          zen_passsave) x="off (your password manager keeps them)";; zen_autofill) x="off (your password manager can fill them)";;
+          zen_askperms) x="blocked (allow a site by hand when you need it)";; zen_referer) x="only the site you came from";;
+          zen_netcheck) x="off (Wi-Fi sign-in pages no longer pop up by themselves: open any http site to get one)";; *) x="off";; esac
+        k=""; [ "$id" = zen_doh ] && k=pick   # a choice: your own DNS filter would no longer see Zen's lookups
+        padd "$id" "${TITLES[$i]}: $x (waits for Zen to quit)" "python3 $(qq "$HERE/lib/arc_zen.py") zen-pref set$s" \
+          "python3 $(qq "$HERE/lib/arc_zen.py") zen-pref undo$u" "" "tty $k"
+        pshow "wait for Zen to quit · in Zen's prefs.js set$s";;
+      zen_ublock) x=$(python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import arc_zen; print(arc_zen.UBLOCK_PAGE, arc_zen.zen_app() or "", sep="\t")' "$HERE/lib" 2>/dev/null)
+        u="${x#*$'\t'}"; x="${x%%$'\t'*}"
+        [ -n "$x" ] && [ -n "$u" ] || continue
+        padd zen_ublock "Install uBlock Origin in Zen: veil opens its page on Mozilla's add-on site in Zen (Zen goes online, veil doesn't); you click Add to Zen, then Add" \
+          "open -a $(qq "$u") $(qq "$x") && fx_wait 'Click Add to Zen, then Add'" "# Zen > Add-ons and themes > uBlock Origin > Remove" "" tty
+        pwhy "not installed yet: click Add to Zen on the page, then Add";;
+      zen_containers)
+        x=$(sed -n 's/^\([^#|][^|]*\)|.*/\1/p' "$STATE/zen-containers.conf" 2>/dev/null || true)
+        [ -n "$x" ] || x=$(sed -n 's/^\([^#|][^|]*\)|.*/\1/p' "$HERE/lib/zen_containers.conf")
+        padd zen_containers "Zen: a container each for $(echo $x | sed 's/ /, /g'); their sites always open in it, so their logins and cookies stay there (waits for Zen to quit; you sign in to each service once more, inside its container)" \
+          "python3 $(qq "$HERE/lib/arc_zen.py") zen-containers set" "python3 $(qq "$HERE/lib/arc_zen.py") zen-containers undo" "" tty
+        pshow "wait for Zen to quit · keep a copy of containers.json · add the containers and their sites (lib/zen_containers.conf, or ~/.config/veil/zen-containers.conf) · set $SWITCH_SHOW";;
+      zen_passwords) mnote "${TITLES[$i]}: ${INFOS[$i]}";;
+      claude_mcp|claude_ext) mnote "${TITLES[$i]}: the lockdown profile blocks them once installed; to remove one: Claude > Settings";;
+      claude_browser|claude_bypass)
+        if [ "$id" = claude_browser ]; then k=allowAllBrowserActions; x="Stop Claude's browser acting on any site without asking"
+        else k=bypassPermissionsGateByAccount; x="Lock Claude's skip-all-approvals mode for every account"; fi
+        f="$FXDIR/claude_desktop_config.before-$k.json"
+        padd "$id" "$x (Claude quits like ⌘Q, one setting changes, Claude reopens)" "fx_claude_pref $k false $(qq "$f")" \
+          "cp $(qq "$f") $(qq "$CLAUDE_CFG")"
+        pshow "quit Claude · keep a copy of claude_desktop_config.json · set preferences.$k to false · reopen Claude";;
+      ai_perms) while IFS=$'\t' read -r svc cl ty; do [ -n "$cl" ] || continue
+          kept ai_perms "$(tcc_name "$svc"): $cl" && continue
+          if [ "$ty" = 1 ]; then mnote "$(tcc_name "$svc"): $cl is a program, not an app, so tccutil can't take it back: System Settings > Privacy & Security"; continue; fi
+          padd ai_perms "Take $(tcc_name "$svc") back from $cl (it asks again the next time it needs it)" \
+            "tccutil reset $(qq "${svc#kTCCService}") $(qq "$cl")" "# can't be undone by a command: allow it again when the app asks" "$(tcc_name "$svc"): $cl" pick
+        done <<< "$(ai_grants)";;
+    esac
+  done
+  if [ -n "$dns" ]; then
+    if [ -n "$tsfix" ]; then mnote "DNS: Tailscale DNS (above) fixes it"
+    else mnote "DNS: which encrypted DNS to use is your choice (Tailscale DNS, a NextDNS profile or your VPN's); veil doesn't change network settings"; fi
+  fi
+  if [ -z "$WANT" ] && [ -s "$KEPT" ]; then mnote "$(wc -l < "$KEPT" | tr -d ' ') item(s) you kept as they are: veil fix --unkeep to see them"; fi
+  if [ -z "$WANT" ] && [ -z "${ALL:-}" ]; then n=$(due_count); [ "${n:-0}" -gt 0 ] && mnote "$n checklist question(s) only you can answer: $(due_names)"; fi
+  return 0
+}
+# veil all (veil checkup is the same): the fix pipeline for everything at once. Besides the Mac's findings, the plan
+# gets updates (Homebrew, App Store, macOS: checking goes online), Mole's cleanups if Mole is installed, the iPhone
+# read from its backup if veil iphone setup was done, and the checklists with questions due.
+due_in() {  # checklist -> how many of its questions are due
+  local f id n=0; f=$(checklist_file "$1") || { echo 0; return; }
+  while IFS='|' read -r id _; do case "$id" in ''|\#*) continue;; esac; is_due "$id" && n=$((n+1)); done < "$f"; echo $n; }
+fix_plan_all() {
+  local o n k bk=""
+  printf "  %s(updates: Homebrew, App Store and macOS go online to check…)%s\n" "$D" "$N"
+  if have brew; then
+    brew update >/dev/null 2>&1
+    o=$(brew outdated --greedy 2>/dev/null | awk '{print $1}'); n=$(printf '%s\n' "$o" | grep -c .)
+    if [ "$n" -gt 0 ]; then printf "  %s Homebrew  %s%d out of date%s\n" "$(icon warn)" "$D" "$n" "$N"
+      padd update_brew "Upgrade $n Homebrew formula(s) and app(s), apps that update themselves included: $(printf '%s\n' "$o" | head -8 | tr "\n" " " | sed "s/ $//")$([ "$n" -gt 8 ] && echo '…')" \
+        "brew upgrade && brew upgrade --cask --greedy && brew cleanup" "# brew can't go back a version; to hold one next time: brew pin <name>" "" tty
+      pchk '[ -z "$(brew outdated --greedy 2>/dev/null)" ]'; pwhy "some didn't upgrade: brew outdated --greedy shows which"
+    else printf "  %s Homebrew  %sup to date%s\n" "$(icon ok)" "$D" "$N"; fi
+  fi
+  if have mas; then
+    o=$(mas outdated 2>/dev/null); n=$(printf '%s\n' "$o" | grep -c .)
+    if [ "$n" -gt 0 ]; then printf "  %s App Store  %s%d out of date%s\n" "$(icon warn)" "$D" "$n" "$N"
+      padd update_mas "Update $n App Store app(s)" "mas upgrade" "# the App Store can't go back a version" "" tty
+      pchk '[ -z "$(mas outdated 2>/dev/null)" ]'; pwhy "mas outdated still lists some: open the App Store (signed in?) and update there"
+    else printf "  %s App Store  %sup to date%s\n" "$(icon ok)" "$D" "$N"; fi
+  fi
+  o=$(tmo 120 softwareupdate --list 2>&1)
+  case "$o" in
+    *"No new software"*) printf "  %s macOS  %sup to date%s\n" "$(icon ok)" "$D" "$N";;
+    *Title:*) o=$(printf '%s\n' "$o" | sed -n 's/.*Title: \([^,]*\).*/\1/p' | tr '\n' ';' | sed 's/;$//; s/;/; /g')
+      printf "  %s macOS  %s%s%s\n" "$(icon warn)" "$D" "$o" "$N"
+      padd update_macos "Install macOS updates: $o (your password; restart afterwards if one needs it)" "sudo softwareupdate --install --all" \
+        "# can't be undone" "" "sudo tty"
+      pchk 'softwareupdate --list 2>&1 | grep -q "No new software"'
+      pwhy "installed, waiting for a restart: Apple menu > Restart";;
+    *) printf "  %s macOS  %scouldn't check (offline?)%s\n" "$(icon na)" "$D" "$N";;
+  esac
+  if have mo; then
+    padd mole_clean "Mole: caches, logs and leftovers (Mole lists what it removes and asks first)" "mo clean" "# Mole deletes what you approve in it" "" tty; pchk rc
+    padd mole_purge "Mole: build folders in your projects, node_modules, target… (you pick in Mole)" "mo purge" "# rebuilt by your next build" "" tty; pchk rc
+    padd mole_installer "Mole: installer files (.dmg, .pkg) you no longer need (you pick in Mole)" "mo installer" "# Mole deletes what you pick in it" "" tty; pchk rc
+  fi
+  if [ -x "$PYV" ] && [ -d "$HOME/Library/Application Support/MobileSync/Backup" ]; then
+    bk=1
+    padd iphone "iPhone: read its settings from the encrypted backup (asks the backup password, changes nothing), then the to-do list of what a backup can't show" \
+      "cmd_iphone check" "# only answers are saved, in ~/.config/veil/answers.tsv" "" tty
+    pchk "[ \$(due_in iphone) = 0 ]"; pwhy "some iPhone items aren't done yet: veil iphone"
+  fi
+  for k in $(checklist_names); do
+    [ "$k" = iphone ] && [ -n "$bk" ] && continue
+    n=$(due_in "$k"); [ "$n" -gt 0 ] || continue
+    padd "list_$k" "Checklist $k: $n question(s) no program can read, as one to-do list, then one \"all done?\"" \
+      "run_checklist $k" "# only answers are saved, in ~/.config/veil/answers.tsv" "" tty
+    pchk "[ \$(due_in $k) = 0 ]"; pwhy "not all done yet: veil $k"
+  done
+  return 0
+}
+fix_show() {  # the dry run
+  local j c t=""
+  printf "\n  %s2 · dry run%s  %s(nothing has been changed)%s\n" "$B" "$N" "$D" "$N"
+  [ $PN -gt 0 ] || printf "  %snothing to change%s\n" "$G" "$N"
+  for ((j=0; j<PN; j++)); do
+    case "${P_FL[$j]}" in *" pick "*) t=" ${Y}· pick${N}";; *) t="";; esac
+    printf "\n  %s%2d%s  %s%s\n" "$B" $((j+1)) "$N" "$(tl "${P_DESC[$j]}")" "$t"
+    c="${P_SHOW[$j]:-${P_CMD[$j]}}"
+    printf "      %srun %s %s\n" "$D" "$N" "$(tl "$c")"
+    printf "      %sundo%s %s\n" "$D" "$N" "$(tl "${P_UNDO[$j]}")"
+  done
+  if [ $MN -gt 0 ]; then
+    printf "\n  %sveil can't change these%s\n" "$B" "$N"
+    for ((j=0; j<MN; j++)); do printf "    · %s\n" "${M_TXT[$j]}"; done
+  fi
+}
+fix_pick() {  # answer -> SEL (indexes from 0), false if it can't be read
+  local a="$1" w j lo hi
+  SEL=""
+  case "$a" in
+    "") for ((j=0; j<PN; j++)); do case "${P_FL[$j]}" in *" pick "*) ;; *) SEL="$SEL $j";; esac; done;;
+    k|K) return 1;;
+    [kK]*) KEEP=1; fix_pick "${a#?}"; return;;
+    a|A|all) for ((j=0; j<PN; j++)); do SEL="$SEL $j"; done;;
+    n|N|no|q|Q) ;;
+    *) for w in $(printf '%s' "$a" | tr ',' ' '); do
+         case "$w" in *-*) lo=${w%%-*}; hi=${w#*-};; *) lo=$w; hi=$w;; esac
+         case "$lo" in ''|*[!0-9]*) return 1;; esac; case "$hi" in ''|*[!0-9]*) return 1;; esac
+         [ "$lo" -ge 1 ] && [ "$hi" -le $PN ] && [ "$lo" -le "$hi" ] || return 1
+         for ((j=lo; j<=hi; j++)); do SEL="$SEL $((j-1))"; done
+       done
+       SEL=$(printf '%s\n' $SEL | sort -nu | tr '\n' ' ');;
+  esac
+  return 0
+}
+fix_run() {  # SEL -> runs each change, logs it, writes undo.sh (newest first)
+  local j out rc bids="" bdone="" undo="" log un
+  for j in $SEL; do case "${P_FL[$j]}" in *" sudo "*)
+    printf "\n  %syour password, once, for the changes that need an administrator%s\n" "$D" "$N"; sudo -v || return 1; break;; esac; done
+  mkdir -p "$FXDIR" && chmod 700 "$STATE/fixes" "$FXDIR"
+  log="$FXDIR/log.txt"; : > "$log"; chmod 600 "$log"
+  for j in $SEL; do case "${P_FL[$j]}" in *" batch "*) bids="$bids ${P_PROBE[$j]}";; esac; done
+  printf "\n  %s4 · fix%s\n" "$B" "$N"
+  for j in $SEL; do
+    printf "  %s→%s %s\n" "$B" "$N" "$(tl "${P_DESC[$j]}")"
+    case "${P_FL[$j]}" in
+      *" batch "*) if [ -z "$bdone" ]; then bdone=1; tcc_reset_gone $bids >/dev/null 2>&1; rc=$?      # all of them at once: one placeholder wait
+                     printf "    %s%s of %s removed together%s\n" "$D" "$TCC_OK" "$((TCC_OK + TCC_BAD))" "$N"
+                     BRC=$rc; BERR="$TCC_ERR"; fi; rc=$BRC; out="$BERR";;
+      *" tty "*) eval "${P_CMD[$j]}" </dev/tty; rc=$?; out="";;
+      *) out=$(eval "${P_CMD[$j]}" 2>&1 </dev/null); rc=$?;;
+    esac
+    P_RC[$j]=$rc; P_ERR[$j]=$(printf '%s' "$out" | grep . | head -1)
+    if [ $rc = 0 ]; then printf "    %sdone%s\n" "$D" "$N"; else printf "    %sfailed (exit %s)%s%s\n" "$R" $rc "${P_ERR[$j]:+: ${P_ERR[$j]}}" "$N"; fi
+    { printf '%s\t%s\texit %s\t%s\n' "$(date +%H:%M:%S)" "${P_ID[$j]}" $rc "${P_CMD[$j]}"; [ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/\t/'; } >> "$log"
+    if [ $rc = 0 ]; then un=$(printf '# %s\n%s\n' "${P_DESC[$j]}" "${P_UNDO[$j]}"); undo="$un"$'\n'"$undo"; fi
+  done
+  { printf '#!/bin/bash\n# Undo of veil fix, %s. Newest change first; delete the lines you want to keep, then: bash %s\n# Lines starting with # are notes (that change has no undo command).\n\n' \
+      "$(date)" "$(tl "$FXDIR")/undo.sh"; printf '%s' "$undo"; } > "$FXDIR/undo.sh"
+  chmod 700 "$FXDIR/undo.sh"
+}
+fix_verify() {  # SEL + a new scan -> ✅ / ❌ per change, with the reason
+  local j i k st det ok=0 open=0 r d
+  printf "\n  %s5 · verify%s  %s(scanning again…)%s\n" "$B" "$N" "$D" "$N"
+  IDS=(); STS=(); TITLES=(); INFOS=(); FIXES=()
+  scan_mac; scan_save
+  for j in $SEL; do
+    st=gone; det=""
+    for i in "${!IDS[@]}"; do [ "${IDS[$i]}" = "${P_ID[$j]}" ] && { st="${STS[$i]}"; det="${INFOS[$i]}"; break; }; done
+    k=""
+    if [ "${P_CHK[$j]}" = rc ]; then [ "${P_RC[$j]}" = 0 ] && k=1
+    elif [ -n "${P_CHK[$j]}" ]; then eval "${P_CHK[$j]}" >/dev/null 2>&1 && k=1
+    else case "$st" in ok|gone) k=1;; na) k=na;;
+      *) if [ -n "${P_PROBE[$j]}" ]; then case " $det " in *" ${P_PROBE[$j]} "*) ;; *) k=1;; esac; fi;; esac; fi
+    d="${P_DESC[$j]%%. *}"; d="${d%% (*}"
+    if [ "$k" = 1 ]; then ok=$((ok+1)); printf "  %s✅ %s%s       %s\n" "$G" "$([ "${P_CHK[$j]}" = rc ] && echo "done " || echo fixed)" "$N" "$(tl "$d")"
+    elif [ "$k" = na ]; then open=$((open+1)); printf "  %s·  can't tell%s  %s: the scan can't read it now (%s)\n" "$D" "$N" "$d" "$det"
+    else open=$((open+1))
+      if [ "${P_RC[$j]}" != 0 ]; then r="the command failed (exit ${P_RC[$j]})${P_ERR[$j]:+: ${P_ERR[$j]}}"
+      elif [ -n "${P_WHY[$j]}" ]; then r="${P_WHY[$j]}"
+      else r="the command ran, but the scan still finds it${det:+: $det}"; fi
+      printf "  %s❌ still open%s  %s\n     %s%s%s\n" "$R" "$N" "$(tl "$d")" "$D" "$r" "$N"; fi
+  done
+  printf "\n  %s%d done%s · %s%d still open%s · log and undo: %s\n" "$G" $ok "$N" "$R" $open "$N" "$(tl "$FXDIR")"
+  if [ -n "${ALL:-}" ]; then
+    printf "  %snext run in about %s days (veil nudge reminds you). Twice a year, a second opinion: KnockKnock (objective-see.org)\n  and the CIS Level 1 check of the macOS Security Compliance Project (pages.nist.gov/macos_security, --check only).%s\n" "$D" "$SCAN_DAYS" "$N"
+  fi
+}
+fix_keep() {  # SEL -> kept.tsv; the changes themselves are not made
+  local j n=0
+  touch "$KEPT"; chmod 600 "$KEPT"
+  for j in $SEL; do
+    if [ -z "${P_PROBE[$j]}" ]; then printf "  %s%s: can't be kept (not one item of a list); left as a finding%s\n" "$D" "$(tl "${P_DESC[$j]}")" "$N"; continue; fi
+    kept "${P_ID[$j]}" "${P_PROBE[$j]}" || printf '%s\t%s\t%s\n' "${P_ID[$j]}" "${P_PROBE[$j]}" "$(today)" >> "$KEPT"
+    n=$((n+1)); printf "  %s✅ kept%s  %s  %s(nothing changed on the Mac)%s\n" "$G" "$N" "${P_PROBE[$j]}" "$D" "$N"
+  done
+  [ $n = 0 ] && return 0
+  IDS=(); STS=(); TITLES=(); INFOS=(); FIXES=(); scan_mac; scan_save
+  printf "  %sthe scan shows it as kept from now on; veil fix --unkeep to be asked again%s\n" "$D" "$N"
+}
+fix_unkeep() {
+  [ -s "$KEPT" ] || { echo "  nothing kept"; return 0; }
+  printf "  kept by you:\n"; awk -F'\t' '{printf "    %s  %s  (since %s)\n", $1, $2, $3}' "$KEPT"
+  ask "Forget all of these, so veil asks again?" || return 0
+  : > "$KEPT"; echo "  forgotten; the next scan flags them again"
+}
+cmd_fix() {
+  local dry="" a w="" i x k
+  for a in ${1+"$@"}; do case "$a" in
+    --dry-run|-n) dry=1;;
+    --unkeep) fix_unkeep; return;;
+    -h|--help|help) echo "veil fix [--dry-run] [what...]   what: a check id or firewall, updates, analytics, sharing, icloud, perms, mail, claude"
+       echo "veil fix --unkeep                 list what you kept as is, and forget it so veil asks again"; return 0;;
+    -*) echo "veil fix [--dry-run] [what...]"; return 2;;
+    *) w="$w $(fix_ids "$a")";; esac; done
+  VN=fix; [ -z "${ALL:-}" ] || VN=all
+  WANT="${w# }"; FXDIR="$STATE/fixes/$(date +%Y-%m-%d-%H%M%S)"
+  printf "%s\n" "${B}veil · $VN$N  ${D}1 detect · 2 dry run · 3 approve · 4 fix · 5 verify$N"
+  printf "\n  %s1 · detect%s  %s(scanning…)%s\n" "$B" "$N" "$D" "$N"
+  IDS=(); STS=(); TITLES=(); INFOS=(); FIXES=()
+  scan_mac
+  for a in ${1+"$@"}; do case "$a" in -*) continue;; esac          # a single id that this Mac has no check for
+    [ "$(fix_ids "$a")" = "$a" ] || continue; k=""
+    for i in "${!IDS[@]}"; do [ "${IDS[$i]}" = "$a" ] && k=1; done
+    [ -n "$k" ] || { echo "  no check called '$a' here (veil fix --help)"; return 2; }; done
+  x=0
+  for i in "${!IDS[@]}"; do
+    if [ -n "$WANT" ]; then case " $WANT " in *" ${IDS[$i]} "*) ;; *) continue;; esac
+    else case "${STS[$i]}" in warn|bad) ;; info) [ "${IDS[$i]}" = perms_stale ] || continue;; *) continue;; esac; fi
+    x=$((x+1)); printf "  %s %s  %s%s%s\n" "$(icon "${STS[$i]}")" "${TITLES[$i]}" "$D" "${INFOS[$i]}" "$N"
+  done
+  [ $x -gt 0 ] || printf "  %s✅ nothing found%s\n" "$G" "$N"
+  for i in "${!IDS[@]}"; do [ "${STS[$i]}" = na ] && case " $WANT " in *" ${IDS[$i]} "*)
+    printf "  %s· = the scan couldn't read it, so veil changes nothing there%s\n" "$D" "$N"; break;; esac; done
+  PN=0; MN=0; fix_plan; [ -z "${ALL:-}" ] || fix_plan_all; fix_show
+  [ $PN -gt 0 ] || return 0
+  if [ -n "$dry" ]; then printf "\n  %sdry run: nothing was changed. veil %s%s runs it after one question.%s\n" "$D" "$VN" "$(for a in ${1+"$@"}; do case "$a" in -*) ;; *) printf ' %s' "$a";; esac; done)" "$N"; return 0; fi
+  printf "\n  %s3 · approve%s\n" "$B" "$N"
+  while :; do
+    a=0; for ((j=0; j<PN; j++)); do case "${P_FL[$j]}" in *" pick "*) ;; *) a=$((a+1));; esac; done
+    if [ $a = 0 ]; then printf "  every change here is a %s· pick%s, so Enter makes none. Numbers make those changes;\n  k and numbers keep those as they are, and the scan stops flagging them (veil fix --unkeep to undo).\n" "$Y" "$N"
+      printf "  numbers (1 3 5-7) · k numbers = keep as is · a = all · n = none  > "
+    else printf "  Enter = all except %s· pick%s · numbers to choose (1 3 5-7) · k numbers = keep as is · a = all · n = none  > " "$Y" "$N"; fi
+    KEEP=""; read -r a 2>/dev/null </dev/tty || { echo; a=n; }
+    fix_pick "$a" && break; echo "  numbers 1-$PN, ranges like 2-4, k and numbers, a or n"
+  done
+  [ -n "${SEL// /}" ] || { echo "  nothing chosen; nothing changed"; return 0; }
+  if [ -n "$KEEP" ]; then fix_keep; return; fi
+  fix_run || { echo "  nothing changed (no administrator password)"; return 1; }
+  fix_verify
+}
+
+cmd_perms() {  # every app's access, grouped by permission
+  local rows
+  rows=$(tcc_rows) || { echo "  can't read the permission databases (give Terminal Full Disk Access)"; return 1; }
+  printf "%s\n" "${B}veil · app permissions on this Mac$N  ${D}(Apple's own apps left out · ⚠ = can see the screen, read every file or control the Mac)$N"
+  printf '%s\n' "$rows" | awk -F'\t' '$2 !~ /^com\.apple\./ && $2 !~ /^\/(System|usr\/libexec|usr\/sbin|usr\/bin|bin|sbin)\// && !seen[$0]++' |
+  while IFS=$'\t' read -r svc cl ty; do [ -n "$cl" ] || continue
+    printf '%s\t%s\t%s\n' "$(tcc_powerful "$svc" && echo "⚠ ")$(tcc_name "$svc")" "$(tcc_label "$cl" "$ty")" "$(tcc_client_gone "$cl" "$ty" && echo " (no longer installed)")"
+  done | sort | awk -F'\t' '{ if ($1 != g) { printf "\n  %s\n", $1; g = $1 } printf "    %s%s\n", $2, $3 }'
+  printf "\n  %sremove what an app doesn't need: System Settings > Privacy & Security · stale ones: veil fix perms%s\n" "$D" "$N"
+}
+
+# ---------------------------------------------------------------------------------------------------- clean
+# Leftovers that keep running after their app is gone, and everything an app you name left on this Mac.
+# A dry run by default. With --apply it asks before each item, stops launch items first, and MOVES (never deletes)
+# each one into ~/.config/veil/removed/<date>/ with a restore.sh that puts everything back.
+SYS="${VEIL_ROOT:-}"                                   # test hook: a fake / for the system folders
+PLISTBUDDY="${VEIL_PLISTBUDDY:-/usr/libexec/PlistBuddy}"
+pl() { "$PLISTBUDDY" -c "Print :$2" "$1" 2>/dev/null; }
+launch_dirs() { printf '%s\n' "$HOME/Library/LaunchAgents" "$SYS/Library/LaunchAgents" "$SYS/Library/LaunchDaemons"; }
+launch_program() { local p; p=$(pl "$1" Program); [ -n "$p" ] || p=$(pl "$1" ProgramArguments:0); printf '%s' "$p"; }
+assoc_ids() { pl "$1" AssociatedBundleIdentifiers | grep -v '[{}]' | sed 's/^ *//; s/^Array.*//' | grep .; }
+app_installed() {  # bundle id -> true if an app with it is on this Mac (Spotlight, then the usual folders)
+  [ -n "$(tmo 5 mdfind "kMDItemCFBundleIdentifier == '$1'" 2>/dev/null | head -1)" ] && return 0
+  local a; for a in "$SYS"/Applications/*.app "$HOME"/Applications/*.app; do
+    [ "$(pl "$a/Contents/Info.plist" CFBundleIdentifier)" = "$1" ] && return 0; done; return 1
+}
+stale_items() {  # path<TAB>why : launch items whose program is gone or whose app is gone, and helpers nothing starts
+  local d f b prog ids i gone helper
+  while IFS= read -r d; do
+    for f in "$d"/*.plist; do
+      [ -f "$f" ] || continue; b=$(basename "$f" .plist); case "$b" in com.apple.*) continue;; esac
+      prog=$(launch_program "$f"); helper="$SYS/Library/PrivilegedHelperTools/$b"
+      case "$prog" in /*) if [ ! -e "$SYS$prog" ] && [ ! -e "$prog" ]; then printf '%s\tstarts %s, which no longer exists\n' "$f" "$prog"; continue; fi;; esac
+      ids=$(assoc_ids "$f"); [ -n "$ids" ] || continue
+      gone=1; for i in $ids; do app_installed "$i" && { gone=0; break; }; done
+      if [ $gone = 1 ]; then printf '%s\tits app (%s) is no longer installed\n' "$f" "$(echo $ids)"
+        [ -e "$helper" ] && printf '%s\thelper of %s, whose app is gone\n' "$helper" "$b"; fi
+    done
+  done < <(launch_dirs)
+  for f in "$SYS"/Library/PrivilegedHelperTools/*; do
+    [ -f "$f" ] || continue; b=$(basename "$f")
+    grep -lqs "$b" "$SYS"/Library/LaunchDaemons/*.plist 2>/dev/null || printf '%s\tprivileged helper that nothing starts any more\n' "$f"
+  done
+}
+lib_dirs() {  # where an app leaves things, one level deep
+  printf '%s\n' "$SYS/Applications" "$HOME/Applications" "$SYS/Library/PreferencePanes" "$HOME/Library/PreferencePanes" \
+    "$SYS/Library/Filesystems" "$SYS/Library/Audio/Plug-Ins/HAL" "$SYS/Library/PrivilegedHelperTools" \
+    "$SYS/Library/Application Support" "$SYS/Library/Preferences" "$SYS/Library/Caches" "$SYS/Library/Logs"
+  launch_dirs
+  local x; for x in "Application Support" Caches Preferences Containers "Group Containers" Logs "Saved Application State" \
+    HTTPStorages WebKit Cookies "Application Scripts"; do printf '%s\n' "$HOME/Library/$x"; done
+}
+match_in() {  # dir, patterns (lower case, one per line) -> full paths of entries whose name contains one
+  # patterns go in through the environment: macOS's awk refuses a newline in a -v value
+  ls -1A "$1" 2>/dev/null | VEIL_D="$1" VEIL_PATS="$2" awk 'BEGIN {d=ENVIRON["VEIL_D"]; n=split(ENVIRON["VEIL_PATS"], p, "\n")}
+    { l=tolower($0); if (l ~ /^com\.apple\./) next; for (i=1; i<=n; i++) if (p[i]!="" && index(l, p[i])) { print d "/" $0; next } }'
+}
+name_items() {  # name -> path<TAB>why for the app's bundle(s) and everything that carries its name, bundle id or vendor id
+  local t nos pats="" vpats="" ids="" d b id v p
+  t=$(printf '%s' "$1" | tr 'A-Z' 'a-z'); nos=$(printf '%s' "$t" | tr -d ' ')
+  pats="$t"$'\n'"$nos"
+  for d in "$SYS/Applications" "$HOME/Applications" "$SYS/Library/PreferencePanes" "$HOME/Library/PreferencePanes" "$SYS/Library/Filesystems" "$SYS/Library/Audio/Plug-Ins/HAL"; do
+    while IFS= read -r b; do [ -n "$b" ] || continue
+      id=$(pl "$b/Contents/Info.plist" CFBundleIdentifier | tr 'A-Z' 'a-z'); [ -n "$id" ] || continue
+      case "$id" in com.apple.*) continue;; esac
+      ids="$ids $id"; v=$(echo "$id" | cut -d. -f1-2); pats="$pats"$'\n'"$id"; vpats="$vpats"$'\n'"$v."
+    done < <(match_in "$d" "$pats")
+  done
+  local all
+  while IFS= read -r d; do
+    all="$pats"; case "$d" in */LaunchAgents|*/LaunchDaemons|*/PrivilegedHelperTools|*/HAL) all="$pats$vpats";; esac
+    while IFS= read -r p; do [ -n "$p" ] || continue
+      b=$(basename "$p" | tr 'A-Z' 'a-z')
+      case "$b" in *"$t"*|*"$nos"*) printf '%s\tnamed %s\n' "$p" "$1";;
+        *) printf '%s\tsame bundle or vendor id (%s)\n' "$p" "$(echo $ids)";; esac
+    done < <(match_in "$d" "$all")
+  done < <(lib_dirs)
+}
+uninstallers() {  # bundles among the items -> any uninstaller the vendor ships inside them
+  local p; while IFS= read -r p; do case "$p" in *.app|*.fs|*.prefPane)
+    find "$p/Contents" -maxdepth 3 -iname '*uninstall*' \( -name '*.app' -o \( -type f -perm -u+x \) \) 2>/dev/null | grep -v '\.app/.*\.app/' | head -2;; esac; done
+}
+prog_item() {  # a launch item's program -> what to remove with it (the .xpc/.app/.bundle around it), if it lives in a vendor folder
+  local p="$1" f; case "$p" in /Library/*|/usr/local/libexec/*|"$HOME"/Library/*) ;; *) return;; esac
+  f=$(printf '%s' "$p" | awk '{ if (match($0, /\.(xpc|app|bundle)\//)) print substr($0, 1, RSTART+RLENGTH-2); else print }')
+  [ -e "$SYS$f" ] && printf '%s' "$SYS$f"
+}
+with_programs() {  # path<TAB>why lines -> the same, plus the program each launch item starts (when that is a vendor file)
+  local p why x
+  while IFS=$'\t' read -r p why; do printf '%s\t%s\n' "$p" "$why"
+    case "$p" in */LaunchAgents/*.plist|*/LaunchDaemons/*.plist) x=$(prog_item "$(launch_program "$p")")
+      [ -n "$x" ] && printf '%s\tstarted by %s\n' "$x" "$(basename "$p" .plist)";; esac
+  done | awk -F'\t' '!seen[$1]++'
+}
+human() { awk -v k="$1" 'BEGIN { if (k>=1048576) printf "%.1f GB", k/1048576; else if (k>=1024) printf "%.0f MB", k/1024; else printf "%d KB", k }'; }
+
+cmd_clean() {
+  local apply="" a items="" n=0 tot=0 k p why own
+  local names=() args=""                       # args: the names as one string (an empty array is "unbound" in bash 3.2)
+  for a in ${1+"$@"}; do case "$a" in --apply) apply=1;; --dry-run|-n) ;; -*) echo "veil clean [app ...] [--apply]"; return 2;; *) names+=("$a"); args="$args${args:+ }$a";; esac; done
+  local mode="(dry run unless --apply)"; [ -n "$apply" ] && mode="(--apply: asks before each item)"
+  if [ -z "$args" ]; then
+    printf "%s\n" "${B}veil · clean: left behind by removed apps$N  ${D}$mode$N"
+    items=$(stale_items | with_programs)
+  else
+    for a in "${names[@]}"; do
+      # a name ("someapp") or, when the app is already gone, the maker's id from veil scan ("com.example")
+      case "$(printf '%s' "$a" | tr 'A-Z' 'a-z')" in ?|??|???|apple|*com.apple*|com|com.|org|org.|net|net.|io|io.|library|app|helper)
+        echo "  '$a' is too short or too general"; return 2;; esac
+    done
+    printf "%s\n" "${B}veil · clean: $args$N  ${D}$mode$N"
+    items=$(for a in "${names[@]}"; do name_items "$a"; done | with_programs)
+  fi
+  [ -n "$items" ] || { printf "  %s✅ nothing found%s\n" "$G" "$N"; return 0; }
+  items=$(printf '%s\n' "$items" | awk -F'\t' '{ print (($1 ~ /\/Launch(Agents|Daemons)\//) ? 0 : 1) "\t" $0 }' | sort -s -t$'\t' -k1,1 | cut -f2-)  # stop launch items before moving their app
+  while IFS=$'\t' read -r p why; do
+    n=$((n+1)); k=$(du -sk "$p" 2>/dev/null | awk '{print $1}'); tot=$((tot + ${k:-0}))
+    own=""; [ -w "$(dirname "$p")" ] || own=" · needs your password"
+    printf "  %2d %s\n     %s%s · %s%s%s\n" $n "${p/#$HOME/~}" "$D" "$why" "$(human ${k:-0})" "$own" "$N"
+  done <<< "$items"
+  printf "\n  %d item(s), %s\n" $n "$(human $tot)"
+  local u; u=$(printf '%s\n' "$items" | cut -f1 | uninstallers)
+  [ -n "$u" ] && printf "  %sThe maker ships an uninstaller; it also removes drivers and extensions veil can't:%s\n%s\n" "$Y" "$N" "$(echo "$u" | sed "s#^#     #; s#$HOME#~#")"
+  if [ -z "$apply" ]; then printf "  %sNothing was changed. To remove, item by item: veil clean %s--apply%s\n" "$D" "${args:+$args }" "$N"; return 0; fi
+
+  if [ -n "$u" ]; then
+    a=n; [ -n "${VEIL_YES:-}" ] || { printf "\n  Run the maker's uninstaller first? (y/n) "; read -r a; }; case "$a" in y|Y)
+      while IFS= read -r p; do case "$p" in *.app) open -W "$p";; *) "$p";; esac; done <<< "$u"
+      printf "  Done. Run veil clean %s again to see what it left.\n" "$args"; return 0;; esac
+  fi
+  local BK="$STATE/removed/$(date +%Y-%m-%d-%H%M%S)" moved=0 label dest
+  mkdir -p "$BK" && chmod 700 "$STATE/removed" "$BK"
+  printf '#!/bin/bash\n# Undo of veil clean on %s: puts every item back. Log out and in (or restart) afterwards.\n' "$(date)" > "$BK/restore.sh"; chmod 700 "$BK/restore.sh"
+  printf "\n  %sQuit the apps involved first. Each item is moved to %s, not deleted.%s\n" "$D" "${BK/#$HOME/~}" "$N"
+  while IFS=$'\t' read -r -u 3 p why; do
+    printf "\n  %s%s%s\n  %s%s%s\n  Move it out? (y/n/q) " "$B" "${p/#$HOME/~}" "$N" "$D" "$why" "$N"
+    if [ -n "${VEIL_YES:-}" ]; then a=y; echo y; else read -r -n1 a; echo; fi
+    case "$a" in q|Q) break;; y|Y) ;; *) continue;; esac
+    case "$p" in */LaunchDaemons/*.plist) label=$(pl "$p" Label); sudo launchctl bootout "system/${label:-$(basename "$p" .plist)}" 2>/dev/null;;
+      */LaunchAgents/*.plist) label=$(pl "$p" Label); launchctl bootout "gui/$(id -u)/${label:-$(basename "$p" .plist)}" 2>/dev/null;; esac
+    dest="$BK$p"; mkdir -p "$(dirname "$dest")"
+    if mv "$p" "$dest" 2>/dev/null || sudo mv "$p" "$dest"; then
+      moved=$((moved+1)); printf 'sudo mkdir -p %q && sudo mv %q %q\n' "$(dirname "$p")" "$dest" "$p" >> "$BK/restore.sh"
+      printf "  %s→ moved%s\n" "$G" "$N"
+    else printf "  %s→ couldn't move it (macOS may protect it: give Terminal Full Disk Access, or use the maker's uninstaller)%s\n" "$R" "$N"; fi
+  done 3<<< "$items"
+  printf "\n  %d moved to %s\n  undo: %s\n" $moved "${BK/#$HOME/~}" "${BK/#$HOME/~}/restore.sh"
+  # items from system folders keep their owner (root) so a restore puts them back exactly; deleting them needs sudo
+  if [ -n "$(find "$BK" -user 0 -print -quit 2>/dev/null)" ]; then
+    printf "  once all is well: sudo rm -rf %s  %s(some items belong to the system)%s\n" "${BK/#$HOME/~}" "$D" "$N"
+  else printf "  once all is well: rm -rf %s\n" "${BK/#$HOME/~}"; fi
+}
+
+# ---------------------------------------------------------------------------------------------------- update
+# Runs the updaters you already have: Homebrew, mas (App Store) and Apple's softwareupdate. veil itself still
+# makes no network calls; those tools do. Shows what's out of date, then asks before each group (--dry-run: only show).
+ask() { local a; printf "  %s (y/n) " "$1"; read -r -n1 a; echo; [ "$a" = y ] || [ "$a" = Y ]; }
+cmd_update() {
+  local dry="" o
+  case "${1:-}" in --dry-run|-n) dry=1;; "") ;; *) echo "veil update [--dry-run]"; return 2;; esac
+  printf "%s\n" "${B}veil · update$N  ${D}(Homebrew, App Store, macOS; asks before each)$N"
+
+  printf "\n  %sHomebrew%s\n" "$B" "$N"
+  if have brew; then
+    local err sec
+    err=$(brew update 2>&1 >/dev/null) || printf "  %scouldn't refresh Homebrew, so the list may be old: %s%s\n" "$Y" "$(echo "$err" | grep -v '^$' | tail -1)" "$N"
+    o=$(brew outdated --greedy --verbose 2>/dev/null)
+    if [ -z "$o" ]; then printf "  %s✅ up to date%s\n" "$G" "$N"
+    elif [ "$(echo "$o" | wc -l)" -le 20 ]; then echo "$o" | sed 's/^/    /'
+    else  # a long list: names only, and the ones that matter for security first
+      sec=$(echo "$o" | awk '{print $1}' | grep -xE 'openssh|openssl(@[0-9]+)?|curl|libnghttp[23]|gnupg|gpgme|libgcrypt|ca-certificates|certifi|git|gh|tailscale|clamav|yara|libfido2|krb5|unbound|gnutls|nss|sudo|wget|bitwarden-cli' | tr '\n' ' ')
+      printf "    %d out of date\n" "$(echo "$o" | wc -l)"
+      [ -n "$sec" ] && printf "    %ssecurity-related: %s%s\n" "$Y" "$sec" "$N"
+      printf "    %s\n" "$(echo "$o" | awk '{print $1}' | tr '\n' ' ' | fold -s -w 96 | sed '2,$s/^/    /')"
+      printf "    %sversions: brew outdated --greedy --verbose · keep one as it is: brew pin <name>%s\n" "$D" "$N"
+      [ -z "$dry" ] && ask "Upgrade these, apps that update themselves included?" && \
+        { brew upgrade; brew upgrade --cask --greedy; brew cleanup; }
+    fi
+  else printf "  %snot installed%s\n" "$D" "$N"; fi
+
+  printf "\n  %sApp Store%s\n" "$B" "$N"
+  if have mas; then
+    o=$(mas outdated 2>/dev/null)
+    if [ -z "$o" ]; then printf "  %s✅ up to date%s\n" "$G" "$N"
+    else echo "$o" | sed 's/^/    /'; [ -z "$dry" ] && ask "Update these?" && mas upgrade; fi
+  else printf "  %sskipped: brew install mas to include App Store apps%s\n" "$D" "$N"; fi
+
+  printf "\n  %smacOS%s\n" "$B" "$N"
+  o=$(softwareupdate --list 2>&1)
+  case "$o" in *"No new software"*) printf "  %s✅ up to date%s\n" "$G" "$N";;
+    *Title:*) echo "$o" | sed -n 's/.*Title: \([^,]*\).*/    \1/p'
+      [ -z "$dry" ] && ask "Install now? Needs your password and may restart the Mac." && sudo softwareupdate --install --all --restart;;
+    *) printf "  %scouldn't check (offline?)%s\n" "$Y" "$N";; esac
+  printf "\n  %sApps installed by dragging from a download update themselves.%s\n" "$D" "$N"
+}
+
+# ---------------------------------------------------------------------------------------------------- iphone
+# Reads settings from the encrypted iPhone backup Finder keeps on this Mac (lib/iphone.py), offline. The one
+# library it needs is installed once into ~/.config/veil/py by: veil iphone setup.
+PYV="$STATE/py/bin/python3"
+cmd_iphone() {
+  case "${1:-}" in
+    setup)
+      [ -x "$PYV" ] && "$PYV" -c 'import iphone_backup_decrypt' 2>/dev/null && { echo "  ready"; return 0; }
+      have python3 || { echo "  needs python3: brew install python"; return 1; }
+      printf "  Install the backup-decryption library (iphone_backup_decrypt 0.11.2 and pycryptodome 4.6.0 from PyPI, checked\n  against the hashes in lib/iphone-requirements.txt) into %s?\n  This is the one time it goes online. (y/n) " "${STATE/#$HOME/~}/py"
+      read -r -n1 a; echo; [ "$a" = y ] || return 0
+      python3 -m venv "$STATE/py" && "$STATE/py/bin/pip" install -q --disable-pip-version-check --require-hashes -r "$HERE/lib/iphone-requirements.txt" \
+        && echo "  ready: veil iphone discover";;   # exact versions with PyPI's hashes: a changed package won't install
+    check)  # read what the backup proves, save those answers, then list the rest
+      local out id ans what n=0
+      printf "%s\n" "${B}veil · iPhone, read from its backup$N  ${D}(offline; the password isn't stored)$N"
+      if out=$(VEIL_HOME="$STATE" "$PYV" "$HERE/lib/iphone.py" check); then
+        local perms=""
+        while IFS=$'\t' read -r id ans what; do [ -n "$id" ] || continue
+          [ "$id" = perm ] && { perms="$perms$(printf '    %-22s %s' "$ans" "$what")"$'\n'; continue; }
+          case "$ans" in yes) save_answer "$id" yes; printf "  %s %s\n" "$(icon ok)" "$what"; n=$((n+1));;
+            no) save_answer "$id" no; printf "  %s %s\n" "$(icon bad)" "$what"; n=$((n+1));;
+            *) printf "  %s %s\n" "$(icon info)" "$what";; esac
+        done <<< "$out"
+        printf "  %s%d answered from the backup%s\n" "$D" $n "$N"
+        [ -n "$perms" ] && printf "\n  %sApps (not Apple's) with access%s  %s(remove what an app doesn't need: Settings > Privacy & Security)%s\n%s" "$B" "$N" "$D" "$N" "$perms"
+        echo
+      else printf "  %scouldn't read the backup; the list below still works%s\n\n" "$Y" "$N"; fi
+      run_checklist iphone "${2:-}";;
+    discover)
+      [ -x "$PYV" ] || { echo "  first: veil iphone setup"; return 1; }
+      printf "%s\n" "${B}veil · iPhone: what the backup holds$N  ${D}(offline; nothing is written but the report)$N"
+      VEIL_HOME="$STATE" "$PYV" "$HERE/lib/iphone.py" discover ${2:+"$2"};;
+  esac
+}
+
+# ---------------------------------------------------------------------------------------------------- all
+cmd_all() { ALL=1 cmd_fix ${1+"$@"}; }   # veil all = veil checkup: see fix_plan_all
+
+# ---------------------------------------------------------------------------------------------------- mail
+# veil mail discover: lists Mail's privacy-related settings (names and on/off values only) so the scan can learn
+# where macOS keeps Protect Mail Activity. Writes ~/.config/veil/mail-discovery.txt (600); reads nothing else.
+cmd_mail() {
+  case "${1:-}" in discover)
+    local f out="$STATE/mail-discovery.txt" n=0
+    : > "$out"; chmod 600 "$out"
+    # every Mail settings file: its own, the shared group container ones, and the system-wide shared one
+    for f in "$HOME"/Library/Containers/com.apple.mail/Data/Library/Preferences/*.plist \
+             "$HOME"/Library/Group\ Containers/*mail*/Library/Preferences/*.plist \
+             "$HOME"/Library/Group\ Containers/*Mail*/Library/Preferences/*.plist \
+             "$HOME/Library/Preferences/com.apple.mail-shared.plist"; do
+      [ -f "$f" ] || continue; n=$((n+1))
+      printf '## %s\n' "${f/#$HOME/~}" >> "$out"
+      # on/off and number settings at any depth whose name looks privacy-related (no text, nothing personal)
+      tmo 5 plutil -p "$f" 2>/dev/null | grep -iE '"[^"]*(privacy|protect|remote|proxy|hideip|hide.?ip|ipaddress|block|tracking|url|load|content|mpp)[^"]*" => (0|1|true|false|-?[0-9]+)$' | sed 's/^ *//' >> "$out"
+    done
+    local acc; acc=$(ls -d "$HOME"/Library/Mail/V*/*-*-*-*-* 2>/dev/null | wc -l | tr -d ' ')
+    printf '## Mail accounts on this Mac: %s\n' "$acc" >> "$out"
+    [ $n = 0 ] && echo "  can't see Mail's settings (give Terminal Full Disk Access, then try again)" && return 1
+    printf "  read %d Mail settings file(s) → %s\n" $n "${out/#$HOME/~}";;
+  *) echo "veil mail discover";; esac
+}
+
+# ---------------------------------------------------------------------------------------------------- clipboard
+# veil clipboard [--no-test] [--restart]: why copying on the iPhone doesn't paste on this Mac (Universal Clipboard,
+# part of Handoff). Checks what the Mac side needs, then waits up to 2 minutes for a copy from the phone. The live
+# test reads only the clipboard's change counter and the kinds of data on it (text, image...), never what's on it.
+# --restart restarts the Handoff and clipboard services (they start again by themselves), after asking.
+pb_count() { tmo 5 osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSPasteboard.generalPasteboard.changeCount' 2>/dev/null; }
+pb_types() { tmo 5 osascript -l JavaScript -e 'ObjC.import("AppKit"); var t = $.NSPasteboard.generalPasteboard.types, o = [];
+  for (var i = 0; i < t.count; i++) o.push(ObjC.unwrap(t.objectAtIndex(i))); o.join(" ")' 2>/dev/null; }
+cmd_clipboard() {
+  local test=1 a o v adv rcv wif gw i start now types bad=0 acct_na= got mac
+  for a in "$@"; do case "$a" in
+    --no-test) test="";;
+    --restart) if ask "Restart the Handoff and clipboard services (sharingd, useractivityd, pboard)?"; then
+                 killall sharingd useractivityd pboard 2>/dev/null; sleep 3; fi;;
+    "") :;; *) echo "veil clipboard [--no-test] [--restart]"; return 2;; esac; done
+  cl() { printf "  %s %-34s %s%s%s\n" "$(icon "$1")" "$2" "$D" "$3" "$N"; [ -n "${4:-}" ] && printf "     %s↳ %s%s\n" "$D" "$4" "$N"; [ "$1" = bad ] && bad=$((bad+1)); return 0; }
+  printf "%s\n" "${B}veil · iPhone → Mac copy and paste$N  ${D}(Universal Clipboard)$N"
+
+  # Newer macOS often keeps the account out of reach of defaults: try the file too, then iCloud's account folder.
+  # Not finding it is "can't tell", not "signed out": a signed-out Mac couldn't receive the live test at all.
+  o=$( { rd MobileMeAccounts Accounts; tmo 5 plutil -p "$HOME/Library/Preferences/MobileMeAccounts.plist" 2>/dev/null; } |
+       sed -n 's/.*AccountID"* *[=>]* *"*\([^";]*@[^";]*\)"*;*.*/\1/p' | head -1)
+  if [ -n "$o" ]; then cl ok "Apple Account" "$o" "the iPhone must use exactly this one (Settings > your name)"
+  elif ls "$HOME/Library/Application Support/iCloud/Accounts/"* >/dev/null 2>&1; then cl ok "Apple Account" "signed in" "the iPhone must use the same one (Settings > your name)"
+  else acct_na=1; cl na "Apple Account" "can't read it here; check System Settings > your name"; fi
+
+  adv=$(rd -currentHost com.apple.coreservices.useractivityd ActivityAdvertisingAllowed)
+  rcv=$(rd -currentHost com.apple.coreservices.useractivityd ActivityReceivingAllowed)
+  if [ "${adv:-1}" = 1 ] && [ "${rcv:-1}" = 1 ]; then cl ok "Handoff" "on"   # no setting saved means the default: on
+  else cl bad "Handoff" "off" "System Settings > General > AirDrop & Handoff > Allow Handoff…"; fi
+
+  o=$(tmo 10 system_profiler SPBluetoothDataType 2>/dev/null | awk -F': ' '/State:/ {print $2; exit}')
+  case "$o" in On) cl ok "Bluetooth" "on";; "") cl na "Bluetooth" "can't read";;
+    *) cl bad "Bluetooth" "$o" "turn it on (Control Centre)";; esac
+
+  wif=$(networksetup -listallhardwareports 2>/dev/null | awk '/Wi-Fi|AirPort/ {getline; print $2; exit}')
+  if [ -z "$wif" ]; then cl bad "Wi-Fi" "no Wi-Fi on this Mac"
+  else o=$(networksetup -getairportpower "$wif" 2>/dev/null | awk '{print $NF}')
+    case "$o" in On) cl ok "Wi-Fi" "on ($wif); joining a network isn't needed";; "") cl na "Wi-Fi" "can't read";;
+      *) cl bad "Wi-Fi" "off" "turn it on: the radio is needed even without a network";; esac; fi
+
+  o=$(scutil --nc list 2>/dev/null | grep '(Connected)' | sed 's/.*"\(.*\)".*/\1/' | tr '\n' ' ')
+  v=$(ifconfig 2>/dev/null | awk '/^utun/ {u=$1} /^[a-z]/ && !/^utun/ {u=""} /inet [0-9]/ && u!="" {sub(":", "", u); print u}' | sort -u | tr '\n' ' ')
+  # Tailscale is fine: Handoff talks to the phone directly over Bluetooth and Apple's peer-to-peer Wi-Fi, not
+  # through the tunnel. Other VPNs can get in the way, so they stay a warning.
+  if [ -n "$o" ] && ! printf '%s' "$o" | grep -qi tailscale; then cl warn "VPN" "connected: ${o% }" "if it still fails, disconnect it and try again"
+  elif [ -n "$o" ] || pgrep -i tailscale >/dev/null 2>&1; then cl ok "VPN" "Tailscale: fine, Handoff doesn't go through it"
+  elif [ -n "$v" ]; then cl warn "VPN" "a tunnel is up (${v% })" "if it still fails, turn it off and try again"
+  else cl ok "VPN" "none connected"; fi
+
+  gw=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}')
+  case "$gw" in 172.20.10.1) cl warn "Personal Hotspot" "this Mac is on the iPhone's hotspot" "join another network, or turn the hotspot off";;
+    *) cl ok "Personal Hotspot" "not in use by this Mac";; esac
+
+  for a in sharingd useractivityd pboard; do
+    pgrep -x "$a" >/dev/null || { cl bad "Service $a" "not running" "veil clipboard --restart, or restart the Mac"; continue; }
+  done
+  pgrep -x sharingd >/dev/null && pgrep -x useractivityd >/dev/null && pgrep -x pboard >/dev/null && cl ok "Handoff services" "running"
+
+  if [ -n "$test" ]; then
+    printf "\n  %sNow copy a photo (or some text) on the iPhone. Waiting up to 2 minutes; Ctrl-C stops.%s\n" "$B" "$N"
+    # macOS marks what comes from another device with com.apple.is-remote-clipboard (clipboard managers use the
+    # same marker). A copy made on this Mac meanwhile (a browser, an editor) has no marker: it's skipped and the
+    # wait goes on, so it can't pass for the iPhone.
+    start=$(pb_count); i=0; now="$start"; got=""; mac=0; types=""
+    if [ -z "$start" ]; then cl na "Live test" "can't read the clipboard"
+    else
+      while [ $i -lt 120 ] && [ -z "$got" ]; do
+        sleep 1; i=$((i+1)); now=$(pb_count)
+        [ -n "$now" ] && [ "$now" != "$start" ] || continue
+        start="$now"; types=$(pb_types)
+        case "$types" in *com.apple.is-remote-clipboard*) got=1;;
+          *) mac=$((mac+1)); printf "     %s%ds: something was copied on this Mac, not the iPhone; still waiting%s\n" "$D" $i "$N";; esac
+      done
+      if [ -n "$got" ]; then
+        case "$types" in *png*|*tiff*|*jpeg*|*heic*|*image*)
+          cl ok "Live test" "an image arrived from the iPhone after ${i}s: copy and paste works" "if ⌘V does nothing, that app doesn't take images: try Notes, or Preview > File > New from Clipboard";;
+          *) cl ok "Live test" "text arrived from the iPhone after ${i}s: copy and paste works";; esac
+        [ -n "$acct_na" ] && printf "     %s(the copy arrived, so both are on the same Apple Account)%s\n" "$D" "$N"
+      elif [ $mac -gt 0 ]; then
+        cl bad "Live test" "nothing from the iPhone in 2 minutes ($mac copy/copies made on this Mac skipped)" "copied on the iPhone and it still says this Mac? Kinds last seen: ${types:-unknown}"
+      else cl bad "Live test" "nothing arrived from the iPhone in 2 minutes"; fi
+    fi
+  fi
+
+  printf "\n  %sOn the iPhone (no program can read these):%s\n" "$B" "$N"
+  printf "    · Settings > General > AirPlay & Continuity > Handoff on\n"
+  printf "    · Wi-Fi and Bluetooth on, Personal Hotspot off (Tailscale is fine; another VPN can get in the way)\n"
+  printf "    · signed in with the same Apple Account, unlocked, within about 10 m of the Mac\n"
+  printf "    · paste within 2 minutes of copying; a big photo takes a few seconds to arrive\n"
+  [ $bad -gt 0 ] || printf "\n  %sAll fine here and it still fails? veil clipboard --restart, then restart both, then Handoff off and on on both.%s\n" "$D" "$N"
+  [ $bad -eq 0 ]
+}
+
+# ---------------------------------------------------------------------------------------------------- report
+cmd_report() {
+  [ "${1:-}" = --json ] && { report_json; return; }
+  printf "%s\n" "${B}veil · report$N"
+  if [ -s "$LAST" ]; then
+    printf "  Mac scan %s: " "$(awk -F'\t' 'NR==1 {print $4}' "$LAST")"
+    awk -F'\t' '{c[$2]++} END {printf "%d ok · %d to look at · %d to fix\n", c["ok"], c["warn"], c["bad"]}' "$LAST"
+    awk -F'\t' '$2=="bad"||$2=="warn" {print "    " ($2=="bad"?"❌ ":"⚠️  ") $3}' "$LAST"
+  else echo "  no scan yet: veil scan"; fi
+  awk -F'\t' '{a[$1]=$2} END {for (k in a) if (a[k]=="no") print "    ❌ answered no: " k}' "$ANSWERS"
+  due_line
+}
+
+# --json: for a dashboard of your own. Ids, statuses, dates and counts only:
+# no titles, details, paths, key names or subscription names. Subscriptions are counted, not listed.
+jstr() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\000-\037')"; }
+report_json() {
+  local sd age=null id st a d sep="" due subs_no=0 subs_due=0
+  sd=$(scan_date); [ -n "$sd" ] && age=$(days_since "$sd")
+  printf '{"veil":1,"generated":%s,"scan":{"date":%s,"age_days":%s,' "$(jstr "$(today)")" "$( [ -n "$sd" ] && jstr "$sd" || echo null)" "$age"
+  if [ -s "$LAST" ]; then
+    awk -F'\t' '{c[$2]++} END {printf "\"ok\":%d,\"warn\":%d,\"bad\":%d,\"info\":%d,\"na\":%d,", c["ok"], c["warn"], c["bad"], c["info"], c["na"]}' "$LAST"
+  fi
+  printf '"checks":['
+  if [ -s "$LAST" ]; then
+    while IFS=$'\t' read -r id st _; do a=$(cis_of "$id"); printf '%s{"id":%s,"status":%s,"cis":%s}' "$sep" "$(jstr "$id")" "$(jstr "$st")" "$( [ -n "$a" ] && jstr "$a" || echo null)"; sep=,; done < "$LAST"
+  fi
+  printf ']},"checklists":['
+  sep=""; local n f q total ndue nno
+  for n in $(checklist_names); do f=$(checklist_file "$n"); total=0; ndue=0; nno=0; q=""
+    while IFS='|' read -r id _; do
+      case "$id" in ''|\#*) continue;; esac
+      total=$((total+1)); is_due "$id" && ndue=$((ndue+1))
+      a=$(answer_of "$id"); [ "${a%%$'\t'*}" = no ] && nno=$((nno+1))
+      [ -n "$a" ] && { q="$q${q:+,}{\"id\":$(jstr "$id"),\"answer\":$(jstr "${a%%$'\t'*}"),\"date\":$(jstr "${a#*$'\t'}")}"; }
+    done < "$f"
+    printf '%s{"name":%s,"questions":%d,"due":%d,"no":%d,"answers":[%s]}' "$sep" "$(jstr "$n")" $total $ndue $nno "$q"; sep=,
+  done
+  printf '],'
+  for id in $(awk -F'\t' '$1 ~ /^sub:/ {print $1}' "$ANSWERS" | sort -u); do
+    a=$(answer_of "$id"); [ "${a%%$'\t'*}" = no ] && subs_no=$((subs_no+1)); is_due "$id" && subs_due=$((subs_due+1))
+  done
+  printf '"subscriptions":{"no":%d,"due":%d},"due":%d,"scan_due":%s}\n' $subs_no $subs_due "$(due_count)" \
+    "$( [ -z "$sd" ] || [ "$age" -ge "$SCAN_DAYS" ] && echo true || echo false)"
+}
+
+# nudge: for ~/.zshrc. Prints one line at most once a day, only when something is due. Never scans by itself.
+cmd_nudge() {
+  local stamp="$STATE/nudged" sd age due msg=""
+  [ "$(cat "$stamp" 2>/dev/null)" = "$(today)" ] && return 0
+  sd=$(scan_date)
+  if [ -z "$sd" ]; then msg="no scan yet"
+  else age=$(days_since "$sd"); [ "$age" -ge "$SCAN_DAYS" ] && msg="last scan $age days ago"; fi
+  due=$(due_count); [ "$due" -gt 0 ] && msg="${msg:+$msg · }$due checklist question(s) due"
+  if claude_here && [ -n "$(claude_pol_missing)" ]; then msg="${msg:+$msg · }Claude lockdown profile is off (veil fix claude)"; fi
+  local new; new=$(ai_new | grep -c .)
+  [ "$new" -gt 0 ] && msg="${msg:+$msg · }Claude/AI apps: $new new permission(s), MCP server(s) or browser bridge(s) since the last scan"
+  today > "$stamp"; chmod 600 "$stamp"
+  [ -n "$msg" ] && printf "%sveil:%s %s %s(run: veil all)%s\n" "$B" "$N" "$msg" "$D" "$N"
+  return 0
+}
+
+# ---------------------------------------------------------------------------------------------------- menu
+# Plain `veil`: a full-screen menu like Mole's. ↑/↓ or j/k move, Enter runs, a number jumps, q quits.
+# Pure bash 3.2 + tput; after an action, any key comes back to the menu. Not a terminal: the usage instead.
+M_KEYS=(); M_LABELS=(); M_DESCS=()
+madd() { M_KEYS+=("$1"); M_LABELS+=("$2"); M_DESCS+=("$3"); }
+menu_items() {
+  M_KEYS=(); M_LABELS=(); M_DESCS=()
+  madd scan     "Scan this Mac"          "every setting veil checks, and what changed since the last scan"
+  madd fix      "Fix everything"         "detect, dry run with undo, one approval, fix, verify"
+  madd checkup  "Do it all"              "Mac fixes, updates, Mole, iPhone and checklists: one plan, one question"
+  madd perms    "App permissions"        "which apps can see the screen, read every file, use the camera…"
+  madd iphone   "iPhone"                 "read its privacy settings and app permissions from the encrypted backup"
+  local n
+  for n in $(checklist_names); do [ "$n" = iphone ] && continue
+    madd "list:$n" "$(sed -n 's/^# title: //p' "$(checklist_file "$n")" | sed 's/  (.*//')" "the questions only you can answer"; done
+  madd clean    "Clean up leftovers"     "what removed apps left behind (a preview first, then asks)"
+  madd update   "Update"                 "Homebrew, App Store and macOS, asking before each"
+  madd report   "Report"                 "one screen: last scan, answers, what's due"
+  madd quit     "Quit"                   ""
+}
+menu_status() {  # one line: last scan and what's due
+  local sd age due
+  sd=$(scan_date)
+  if [ -n "$sd" ]; then age=$(days_since "$sd")
+    printf "%s" "$(awk -F'\t' '{c[$2]++} END {printf "%d ok · %d to look at · %d to fix", c["ok"], c["warn"], c["bad"]}' "$LAST")"
+    printf " %s· last scan %s%s" "$D" "$( [ "$age" = 0 ] && echo today || echo "$age days ago")" "$N"
+  else printf "%sno scan yet%s" "$Y" "$N"; fi
+  due=$(due_count); [ "$due" -gt 0 ] && printf " %s· %d question(s) due%s" "$Y" "$due" "$N"
+}
+M_STATUS=""
+menu_draw() {  # $1 = selected index. Redraws over the old frame (no full clear: that flashed blank on every key),
+               # each line ending in "clear to end of line"; the status line is worked out once, not per key.
+  local i sel=$1 E=$'\033[K'
+  printf '\033[H'
+  printf "%s\n  %sveil%s  %sprivacy for your Mac, iPhone and accounts · offline · nothing leaves this Mac%s%s\n" "$E" "$B" "$N" "$D" "$N" "$E"
+  printf "  %s%s\n%s\n" "$M_STATUS" "$E" "$E"
+  for i in "${!M_KEYS[@]}"; do
+    if [ "$i" = "$sel" ]; then printf "  %s▸ %-2s %s%s%s\n" "$B$G" "$((i+1))" "${M_LABELS[$i]}" "$N" "$E"
+    else printf "    %s%-2s%s %s%s\n" "$D" "$((i+1))" "$N" "${M_LABELS[$i]}" "$E"; fi
+  done
+  printf "%s\n  %s%s%s%s\n%s\n" "$E" "$D" "${M_DESCS[$sel]}" "$N" "$E" "$E"
+  printf "  %s↑↓ move · Enter run · 1-9 jump · q quit%s%s\033[J" "$D" "$N" "$E"
+}
+menu_run() {  # $1 = key of the chosen item
+  printf '\033[H\033[2J'; tput cnorm 2>/dev/null
+  case "$1" in
+    scan) cmd_scan --diff;; fix) cmd_fix;; checkup) cmd_all;; perms) cmd_perms;;
+    iphone) if [ -x "$PYV" ] && [ -d "$HOME/Library/Application Support/MobileSync/Backup" ]; then cmd_iphone check; else run_checklist iphone; fi;;
+    list:*) run_checklist "${1#list:}";;
+    clean) cmd_clean; [ -n "$(stale_items 2>/dev/null)" ] && ask "Move them out now (with an undo)?" && cmd_clean --apply;;
+    update) cmd_update;; report) cmd_report;;
+  esac
+  printf "\n  %spress any key for the menu%s " "$D" "$N"; read -rsn1 _
+}
+menu() {
+  [ -t 0 ] && [ -t 1 ] || { usage; return 0; }
+  local sel=0 k k2 rest last
+  menu_items; last=$((${#M_KEYS[@]} - 1)); M_STATUS=$(menu_status); printf '\033[H\033[2J'
+  trap 'tput cnorm 2>/dev/null; printf "\n"; exit 0' INT TERM
+  while :; do
+    tput civis 2>/dev/null; menu_draw $sel
+    IFS= read -rsn1 k
+    case "$k" in
+      $'\033') # arrows: Esc [ A/B, or Esc O A/B in "application" mode (iTerm and others). No timeout: bash 3.2's
+               # read -t can come back empty and looked like a lone Esc. q quits instead.
+               IFS= read -rsn1 rest; case "$rest" in "["|O) IFS= read -rsn1 k2; rest="$rest$k2";; esac
+               case "$rest" in "[A"|OA) sel=$(( sel > 0 ? sel - 1 : last ));; "[B"|OB) sel=$(( sel < last ? sel + 1 : 0 ));; esac;;
+      k) sel=$(( sel > 0 ? sel - 1 : last ));; j) sel=$(( sel < last ? sel + 1 : 0 ));;
+      [1-9]) [ "$k" -le $((last + 1)) ] && { sel=$((k - 1)); [ "${M_KEYS[$sel]}" = quit ] && break; menu_run "${M_KEYS[$sel]}"; menu_items; M_STATUS=$(menu_status); printf '\033[H\033[2J'; }; ;;
+      q|Q) break;;
+      "") [ "${M_KEYS[$sel]}" = quit ] && break; menu_run "${M_KEYS[$sel]}"; menu_items; M_STATUS=$(menu_status); printf '\033[H\033[2J';;
+    esac
+  done
+  tput cnorm 2>/dev/null; printf '\033[H\033[2J'; trap - INT TERM
+}
+
+# Everything runs from main, called on the last line: bash reads a script while it runs, so a file changed
+# mid-run (an update, an edit) could otherwise be half old, half new. With "main; exit" all of it is read first.
+main() {
+  case "${1:-}" in
+    "") menu;;
+    scan) cmd_scan "${2:-}";;
+    diff) cmd_diff "${2:-}";;
+    list) cmd_list;;
+    new) cmd_new "${2:-}";;
+    subs) cmd_subs;;
+    fix) shift; cmd_fix ${1+"$@"};;
+    clean) shift; cmd_clean ${1+"$@"};;
+    update) cmd_update "${2:-}";;
+    all|checkup) shift; cmd_all ${1+"$@"};;
+    mail) cmd_mail "${2:-}";;
+    claude) case "${2:-}" in discover) cmd_claude_discover "${3:-}";; *) run_checklist claude "${2:-}";; esac;;
+    perms) cmd_perms;;
+    clipboard) shift; cmd_clipboard ${1+"$@"};;
+    iphone) case "${2:-}" in setup|discover) cmd_iphone "$2" "${3:-}";;
+      --list) run_checklist iphone;;
+      *) if [ -x "$PYV" ] && [ -d "$HOME/Library/Application Support/MobileSync/Backup" ]; then cmd_iphone check "${2:-}"; else run_checklist iphone "${2:-}"; fi;; esac;;
+    arc) case "${2:-}" in discover) shift 2; cmd_arc_discover ${1+"$@"};;
+      version) cmd_arc_version;;
+      zen) cmd_arc_zen;;
+      check|extensions|tabs|settings|sync) s="$2"; shift 2; cmd_arc_py "$s" ${1+"$@"};; *) shift; cmd_arc ${1+"$@"};; esac;;
+    report) cmd_report "${2:-}";;
+    nudge) cmd_nudge;;
+    help|-h|--help) usage;;
+    *) if checklist_file "$1" >/dev/null; then run_checklist "$1" "${2:-}"; else usage; exit 2; fi;;
+  esac
+}
+main "$@"; exit $?
